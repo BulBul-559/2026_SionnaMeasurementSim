@@ -455,7 +455,7 @@ def _process_scene(config: _WorkerConfig, start: float) -> CFRSceneResult:
     label_file = _resolve_optional_existing(label_file)
     scene_file = _resolve_optional_existing(scene_file)
 
-    source_layout = _inspect_source_layout(source_entries, source_paths, scene_id=scene_id)
+    source_layout = _inspect_source_layout(manifest, source_paths, scene_id=scene_id)
     assets = _collect_scene_assets(
         label_file=label_file,
         scene_file=scene_file,
@@ -1131,12 +1131,13 @@ def _optional_float(value: Any) -> float:
 
 
 def _inspect_source_layout(
-    entries: list[dict[str, Any]],
+    manifest: dict[str, Any],
     source_paths: tuple[Path, ...],
     *,
     scene_id: str | None = None,
 ) -> _SourceLayout:
-    checks = UplinkShardCheck(scene_id)
+    checks = UplinkShardCheck(scene_id, manifest)
+    entries = manifest["results"]
     link_count = 0
     tx_total = 0
     rx_count = rx_ant = tx_ant = subcarriers = -1

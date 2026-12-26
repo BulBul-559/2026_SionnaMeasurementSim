@@ -40,15 +40,49 @@ def read_global_indices(
     return values.astype(np.int64, copy=False)
 
 
+def _planned_shards(manifest: dict[str, Any]) -> int | None:
+    """Check the leaf count separately from the original number of solve groups."""
+    plan = manifest.get("sharding", {})
+    if not isinstance(plan, dict):
+        raise ValueError("Invalid source sharding metadata")
+    leaves = len(manifest["results"])
+    declared = plan.get("result_file_count", leaves)
+    if type(declared) is not int or declared != leaves:
+        raise ValueError("Source result_file_count disagrees with listed shards")
+    if "planned_shard_count" not in plan:
+        return None  # Older archives may only record the parent count inside H5.
+    parents = plan["planned_shard_count"]
+    if type(parents) is not int or not 0 < parents <= leaves:
+        raise ValueError("Invalid source planned_shard_count")
+    fallback = plan.get("fallback", {})
+    if not isinstance(fallback, dict):
+        raise ValueError("Invalid source fallback metadata")
+    if "split_count" in fallback:
+        # A split replaces one leaf by 2..split_factor children. The last
+        # parent may have fewer UEs than split_factor. Nested splits count too.
+        splits = fallback["split_count"]
+        if type(splits) is not int or splits < 0 or leaves < parents + splits:
+            raise ValueError("Missing fallback results in scene manifest")
+        if "split_factor" in fallback:
+            factor = fallback["split_factor"]
+            if type(factor) is not int or factor < 2 or leaves > parents + splits * (factor - 1):
+                raise ValueError("Invalid fallback result count in scene manifest")
+    return parents
+
+
 class UplinkShardCheck:
     """One fixed BS axis and disjoint global UE sets, including fallback leaves."""
 
-    def __init__(self, scene_id: str | None = None) -> None:
+    def __init__(
+        self, scene_id: str | None = None, manifest: dict[str, Any] | None = None
+    ) -> None:
         self.scene_id = scene_id
         self.ue_ids: set[int] = set()
         self.reference: dict[str, Any] | None = None
-        self.parents: set[int] = set()
-        self.count: int | None = None
+        self.parents: dict[int, int] = {}
+        self.depths: dict[int, int] = {}
+        self.count = _planned_shards(manifest) if manifest is not None else None
+        self.leaves: set[str] = set()
 
     def add(self, h5: h5py.File, entry: dict[str, Any], *, labels: bool = False) -> None:
         if "bundle" in h5 or entry.get("bundle_fragment_id"):
@@ -69,17 +103,35 @@ class UplinkShardCheck:
         if self.ue_ids.intersection(tx):
             raise ValueError(f"{h5.filename}: duplicate global UE identity")
         self.ue_ids.update(tx.tolist())
+        if "shard_id" in entry:
+            raw = entry["shard_id"]
+            leaf = str(raw).strip()
+            if type(raw) not in (int, str) or not leaf or leaf in self.leaves:
+                raise ValueError(f"{h5.filename}: duplicate or empty shard id")
+            self.leaves.add(leaf)
+        for key in ("shard_count", "shard_index", "parent_shard_index", "fallback_level"):
+            if key in entry and (type(entry[key]) is not int or entry[key] < 0):
+                raise ValueError(f"{h5.filename}: invalid {key}")
+        count = entry.get("shard_count", self.count)
+        index = entry.get("shard_index", entry.get("parent_shard_index"))
         if "shard/shard_count" in h5:
-            count = int(h5["shard/shard_count"][()])
-            index = int(h5["shard/shard_index"][()])
+            stored_count = int(h5["shard/shard_count"][()])
+            stored_index = int(h5["shard/shard_index"][()])
+            if count not in (None, stored_count) or index not in (None, stored_index):
+                raise ValueError(f"{h5.filename}: shard identity disagrees with manifest")
+            count, index = stored_count, stored_index
+        if count is not None:
             if (
-                self.count not in (None, count)
+                type(count) is not int
+                or self.count not in (None, count)
+                or type(index) is not int
                 or not 0 <= index < count
-                or entry.get("shard_index", index) != index
+                or entry.get("parent_shard_index", index) != index
             ):
                 raise ValueError(f"{h5.filename}: inconsistent shard identity")
             self.count = count
-            self.parents.add(index)
+            self.parents[index] = self.parents.get(index, 0) + 1
+            self.depths[index] = max(self.depths.get(index, 0), entry.get("fallback_level", 0))
 
         frequency = h5["frequency/frequencies_hz"][()]
         if (
@@ -163,6 +215,10 @@ class UplinkShardCheck:
     def finish(self) -> None:
         if not self.ue_ids or (self.count is not None and len(self.parents) != self.count):
             raise ValueError("Incomplete shard coverage in scene manifest")
+        # Each fallback ancestor has at least one other branch. This lower
+        # bound still holds for archives without a declared result file count.
+        if any(leaves <= self.depths[parent] for parent, leaves in self.parents.items()):
+            raise ValueError("Incomplete fallback subtree in scene manifest")
 
 
 def source_digest(
