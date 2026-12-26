@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>物理分布与空间采样 · SionnaSim</title>
+<style>
+body{background:#f3f5f7;color:#192e3e;font:15px/1.6 system-ui,sans-serif;margin:2rem auto;max-width:1120px;padding:0 4%}
+h1,h2,p{margin:.4em 0}h2{font-size:1.05rem}small,p{color:#455a68}a{color:#075967}
+section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,390px),1fr));gap:1rem;margin:1rem 0}
+article,select{background:white;border:1px solid #d8e0e7;border-radius:.5rem;padding:.8rem 1rem}
+select{margin:.5rem;max-width:80%;font:inherit}svg{display:block;width:100%}text{font:12px system-ui,sans-serif;fill:#43566b}
+table{width:100%;border-collapse:collapse}td,th{text-align:right;padding:.4em;border-bottom:1px solid #e1e6e9}
+th:first-child,td:first-child{text-align:left}.bars{display:flex;align-items:end;height:2.3rem;gap:2px}.bars b{display:block;background:#067c74;flex:1;min-width:5px}code{overflow-wrap:anywhere}span{margin-right:1.2em}
+</style>
+<header>
+<small>SIONNASIM　/　V3 · T</small>
+<h1>物理分布与空间采样</h1>
+<p id="all"></p>
+<label>当前场景 <select id="pick"></select></label>
+<article>
+<h2 id="summary"></h2>
+<p id="coverage"></p>
+<p id="source"></p>
+<p id="note"></p>
+<span style="color:#00756e">● 含直达径</span><span style="color:#9a5b00">● 仅非直达径</span>
+<span style="color:#bc2357">× 无径</span><span style="color:#7137ad">＋ 有径零响应</span>■ 基站
+</article>
+</header>
+<section id="charts"></section>
+<article>
+<h2>当前场景的完整统计</h2>
+<table>
+<thead><tr><th>指标</th><th>有值链路</th><th>缺失或未定义</th><th>分箱计数</th></tr></thead>
+<tbody id="counts"></tbody>
+</table>
+<p>悬停在柱上可查看分箱范围和链路数。每个指标的柱高按本行最高计数缩放。增益先对全部快照、端口和频点的线性功率取均值，再换算为 dB。零功率参与均值，单独绘点时没有有限 dB 值。时延取第一个快照，首径为全部端口的最早有效到达，RMS 以路径功率加权。首径距离图的虚线表示设备原点间直线距离。</p>
+<p>空间图使用场景本地 XY 投影。多个基站可对应同一 UE，重合的标记可在逐链路表中区分。几何可达只要求存在路径，未设功率门限。缺少产品的指标留空。</p>
+</article>
+<p><a href="links.parquet">逐链路表</a>　<a href="summary.json">分布直方图与统计口径</a></p>
+<small><code id="pin"></code></small>
+<script type="application/json" id="payload">__DATA__</script>
+<script>
+'use strict'
+const byId=id=>document.getElementById(id)
+const {report,samples}=JSON.parse(byId('payload').textContent)
+const pick=byId('pick')
+const fmt=x=>Number.isFinite(x)?Number(x.toPrecision(4)):'—'
+const names={distance_m:'设备距离 (m)',mean_cfr_gain_db:'平均 CFR 增益 (dB)',first_range_m:'首径距离 (m)',
+  first_delay_ns:'首径时延 (ns)',excess_range_m:'首径距离减设备距离 (m)',rms_delay_ns:'RMS 时延扩展 (ns)',
+  path_count:'路径数',ue_x_m:'X (m)',ue_y_m:'Y (m)'}
+function draw(data,x,y,spatial=false){
+  const panel=document.createElement('article')
+  const rows=data.filter(r=>Number.isFinite(r[x])&&Number.isFinite(r[y]))
+  const stations=spatial?[...new Map(data.map(r=>[r.bs_id,r])).values()]:[]
+  const title=document.createElement('h2')
+  title.textContent=(spatial?'采样位置':names[x]+' × '+names[y])+' · '+rows.length+' 条'
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg')
+  svg.setAttribute('viewBox','0 0 470 300')
+  panel.append(title,svg)
+  byId('charts').append(panel)
+  function add(tag,attrs,txt){
+    const node=document.createElementNS(svg.namespaceURI,tag)
+    for(const [key,val] of Object.entries(attrs))node.setAttribute(key,val)
+    if(txt!==undefined)node.textContent=txt
+    svg.append(node)
+    return node
+  }
+  if(!rows.length){add('text',{x:140,y:143},'预览中没有可用的数值对')
+    return}
+  function span(a){
+    const lo=Math.min(...a),hi=Math.max(...a)
+    return [(lo+hi)/2,hi===lo?1:(hi-lo)*1.15]
+  }
+  const ax=span(rows.map(r=>r[x]).concat(stations.map(r=>r.bs_x_m)))
+  const ay=span(rows.map(r=>r[y]).concat(stations.map(r=>r.bs_y_m)))
+  if(spatial){
+    const size=Math.max(ax[1]/360,ay[1]/215)
+    ax[1]=360*size
+    ay[1]=215*size
+  }
+  const X=v=>249+360*(v-ax[0])/ax[1],Y=v=>144-215*(v-ay[0])/ay[1]
+  for(let i=-2;i<=2;i++){
+    const u=ax[0]+i*ax[1]/4,v=ay[0]+i*ay[1]/4
+    add('path',{d:'M'+X(u)+' 36v216 M69 '+Y(v)+'h360',stroke:'#e2e8ec'})
+    add('text',{x:X(u),y:270,'text-anchor':'middle'},fmt(u))
+    add('text',{x:61,y:Y(v)+4,'text-anchor':'end'},fmt(v))
+  }
+  add('text',{x:69,y:18},names[y])
+  add('text',{x:249,y:293,'text-anchor':'middle'},names[x])
+  if(y==='first_range_m'){
+    const l=Math.max(ax[0]-ax[1]/2,ay[0]-ay[1]/2),h=Math.min(ax[0]+ax[1]/2,ay[0]+ay[1]/2)
+    if(l<=h)add('line',{x1:X(l),x2:X(h),y1:Y(l),y2:Y(h),stroke:'#567','stroke-dasharray':'4 3'})
+  }
+  for(const r of rows.sort((a,b)=>Number(a.status!=='response')-Number(b.status!=='response'))){
+    const u=X(r[x]),v=Y(r[y])
+    const node=r.path_group==='no_path'?add('path',{d:'M'+u+' '+v+'m-4 -4l8 8m-8 0l8 -8',stroke:'#bc2357','stroke-width':2}):
+        r.status==='zero_cfr'?add('path',{d:'M'+u+' '+v+'m-5 0h10m-5 -5v10',stroke:'#7137ad','stroke-width':2}):
+        add('circle',{cx:u,cy:v,r:3,fill:r.path_group==='los'?'#00756e':'#ab6a00',opacity:.72})
+    const tip=document.createElementNS(svg.namespaceURI,'title')
+    tip.textContent='BS '+r.bs_id+' · UE '+r.ue_id+' · '+r.status+' · '+fmt(r[x])+' / '+fmt(r[y])
+    node.append(tip)
+  }
+  for(const r of stations)add('rect',{x:X(r.bs_x_m)-5,y:Y(r.bs_y_m)-5,width:10,height:10,stroke:'#152e41',fill:'none','stroke-width':2})
+}
+const total=report.totals
+byId('all').textContent='全计划共 '+report.scenes.length+' 景，'+total.links+' 条链路。含直达径 '+total.los_links+' 条，有几何路径 '+total.geometric_links+' 条。'
+byId('pin').textContent=report.schema+' · A SHA-256 '+report.plan_file_sha256
+report.scenes.forEach((s,i)=>pick.add(new Option(s.scene_id+' / '+s.split,i)))
+function render(){
+  const s=report.scenes[pick.value],data=samples[pick.value],t=s.stats
+  byId('summary').textContent=s.ue_count+' 个 UE　'+s.bs_count+' 个基站　'+t.links+' 条链路　直达径 '+t.los_links+' / '+t.links+'　无径 '+(t.links-t.geometric_links)+'　零响应 '+(t.zero_cfr_links??'—')+' / '+t.cfr_links
+  const bs=Object.entries(s.ue_by_geometric_bs_count).map(([b,n])=>b+' 个基站可达 '+n+' 个 UE')
+  byId('coverage').textContent=s.occupied_xy_cells+' 个 1 m² 采样格，平均每格 '+fmt(s.ue_per_occupied_cell)+' 个 UE。'+bs.join('，')
+  byId('source').textContent=s.coordinate_system+' · '+fmt(report.axes.carrier_hz/1e9)+' GHz · '+s.direction+' · '+s.snapshots+' 个快照 · 时延来源 '+(s.delay_source||'无')+' · 平均 CFR 增益 '+fmt(t.mean_cfr_gain_db)+' dB'
+  byId('note').textContent='按路径类型和响应状态分层预览 '+data.length+' / '+t.links+' 条链路。悬停可查看端点和坐标。'
+  byId('charts').replaceChildren()
+  draw(data,'ue_x_m','ue_y_m',true)
+  draw(data,'distance_m','mean_cfr_gain_db')
+  draw(data,'distance_m','first_range_m')
+  draw(data,'path_count','rms_delay_ns')
+  byId('counts').replaceChildren()
+  for(const [key,h] of Object.entries(t.histograms)){
+    const row=byId('counts').insertRow()
+    for(const cell of [names[key],h.count,h.missing])row.insertCell().textContent=cell
+    const cell=row.insertCell()
+    if(!h.count){cell.textContent='—'
+      continue}
+    const bars=document.createElement('div')
+    bars.className='bars'
+    cell.append(bars)
+    const edges=report.histogram_upper_edges[key]
+    h.bins.forEach((n,i)=>{
+      const bar=document.createElement('b')
+      bar.style.height=n?(100*n/Math.max(...h.bins))+'%':'1px'
+      if(!n)bar.style.background='#d4dfe8'
+      bar.title='['+(edges[i-1]??'−∞')+', '+(edges[i]??'∞')+') · '+n+' 条'
+      bars.append(bar)
+    })
+  }
+}
+pick.addEventListener('change',render)
+render()
+</script>
+</html>

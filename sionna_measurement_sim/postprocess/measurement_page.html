@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SionnaSim · 多场景配对评价</title><style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f7;color:#143749;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1100px;margin:auto;padding:26px}header,footer,.line{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}
+header{border-bottom:1px solid #c6d6da;padding-bottom:12px;color:#06685b;font-weight:650;letter-spacing:.6px}a{color:#04695f}
+h1{font-size:clamp(26px,3.5vw,36px);margin:26px 0 4px;letter-spacing:-.5px}h2{margin:0;font-size:19px}
+p,footer,small,label{color:#506879}p{margin:5px 0 16px}section,.cards>div{border:1px solid #d5e2e5;background:white;padding:20px 22px;border-radius:13px;margin:14px 0}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.cards>div{border-top:3px solid #157667;margin:0}.cards b{display:block;font-size:24px;font-weight:650}
+.controls{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,1fr);gap:14px}select,input,button{background:white;border:1px solid #c2d3d8;color:inherit;border-radius:7px;font:inherit;padding:7px 10px}select{width:100%}label{font-size:14px;display:grid;gap:5px}
+button{cursor:pointer}button:disabled{opacity:.4;cursor:default}input{max-width:220px}
+.scroll{overflow-x:auto}table{min-width:650px;border-collapse:collapse;width:100%;margin:15px 0}td,th{white-space:nowrap;padding:9px 12px;text-align:right;border-bottom:1px solid #dae3e6}th{font-size:13px;background:#f0f5f7;color:#486576;font-weight:600}td:first-child,th:first-child{text-align:left}
+code{overflow-wrap:anywhere;font-size:12px}footer{font-size:13px;margin:24px 0}.meter{display:inline-block;width:92px;background:#e9eff2;height:9px;border-radius:4px;text-align:left;overflow:hidden;margin-right:12px}.meter i{display:block;height:100%;background:#298579}
+#context{font-size:14px;margin:14px 0 0}#description{margin-top:16px}.guide{border-left:3px solid #c57c38;padding:7px 15px;background:#fbf6ec;color:#714824}
+@media(max-width:720px){main{padding:16px}.cards{grid-template-columns:1fr 1fr}.controls{display:block}label{margin:10px 0}.cards>div,section{padding:13px}.cards b{font-size:18px}}
+</style></head><body><main>
+<header><span>SIONNASIM　/　C　配对评价</span><span><a href="summary.json">汇总 JSON</a>　<a href="scenes.parquet">逐景 Parquet</a></span></header>
+<h1>不同观测条件下，信道估计有多准？</h1><p id="overview"></p>
+<section><div class="controls"><label>数据划分、配方和试验<select id="group"></select></label>
+<label>评估区域<select id="region"><option value="measured">实测资源</option><option value="interpolated">插值资源</option><option value="extrapolated">外推资源</option></select></label></div><p id="context"></p></section>
+<div class="cards" id="scores" aria-live="polite"></div>
+<section><h2>指标分母</h2><p id="description"></p><p id="decoder"></p><p id="spatialGuide"></p>
+<p class="guide">全局 NMSE 是误差能量之和除以参考能量之和。场景均值对可评分的每个场景给相同权重。零参考、无资源和估计失败均不进入这两项指标。空值以长横线显示。</p></section>
+<section><div class="line"><h2>逐景定位</h2><input type="search" aria-label="筛选场景" placeholder="筛选场景名" id="search"></div>
+<small>按本组区域 NMSE 从高到低排列，条形长度以同组最大值为基准。筛选只影响表格。</small>
+<div class="scroll"><table><thead><tr><th>场景</th><th>接收帧</th><th>失败 / 成员</th><th>区域 NMSE</th><th>BLER</th><th id="spatial">最小 σ 比值</th><th>明细</th></tr></thead><tbody id="rows"></tbody></table></div>
+<div class="line"><small id="range"></small><div><button id="prev">上一页</button> <button id="next">下一页</button></div></div></section>
+<footer><span>来源批次 SHA-256　<code id="pin"></code></span></footer>
+</main>
+<script type="application/json" id="result">__DATA__</script>
+<script>
+'use strict';
+const D=JSON.parse(document.getElementById('result').textContent);
+const el=id=>document.getElementById(id);
+const set=(id,s)=>{el(id).textContent=s};
+const fmt=n=>n==null?'—':n===0?'0':n<.0001||n>=10000?n.toExponential(3):Number(n.toPrecision(5)).toString();
+function add(parent,tag,t){const node=document.createElement(tag);if(t!=null)node.textContent=t;parent.appendChild(node);return node}
+function conditions(i){
+ const s=D.settings[i],parts=[s.domain];
+ for(const op of s.effects){
+   if(op.kind==='awgn')parts.push(op.snr_db+' dB');
+   else if(op.kind==='thermal_noise')parts.push('热噪声 '+op.temperature_k+' K / NF '+op.noise_figure_db+' dB');
+   else if(op.kind==='cfo')parts.push('CFO '+op.hz+' Hz');
+   else parts.push(op.kind)
+ }
+ if(!s.effects.length)parts.push('无损伤');
+ return parts.join(' · ')
+}
+const c=D.counts;
+set('overview',c.scenes+' 景 · '+c.observations+' 份观测 · '+c.received_frames+' 个接收帧 · '+c.total+' 个成员记录 · '+c.selected_observations+' 份显式选取');
+set('pin',D.pin);
+D.groups.forEach((g,i)=>{add(el('group'),'option',[g.split,g.protocol,conditions(i),'试验 '+g.trial_id,g.recipe_id.slice(0,7),g.axis_sha256.slice(0,6)].join('　/　')).value=i});
+let page=0;
+function render(){
+ const group=Number(el('group').value),g=D.groups[group],key=el('region').value,m=g.metrics[key];
+ set('context',(g.coverage_mode==='selected'?'显式选取':'完整计划')+' · '+g.scenes+' 景 · 参考 '+g.reference+(g.channel_reference?' · '+g.channel_reference:'')+' · 接收机噪声先验 '+g.receiver_prior);
+ const scores=el('scores');scores.replaceChildren();
+ for(const [label,value] of [['全局 NMSE',fmt(m.nmse)],['场景均值',fmt(m.scene_mean_nmse)],['场景 P95',fmt(m.scene_p95_nmse)],['可评分场景',m.scenes_scored+' / '+g.scenes]]){
+   const tile=add(scores,'div');add(tile,'small',label);add(tile,'b',value)
+ }
+ set('description','本组 '+g.received_frames+' 帧，共 '+g.total+' 个成员记录。当前区域计入 '+m.scored+' 条，零参考 '+m.zero_reference+' 条，未分配资源 '+m.no_resources+' 条，估计失败 '+m.estimation_failed+' 条。零参考另计误差能量 '+fmt(m.zero_reference_error_energy)+'。');
+ const d=g.decoder;set('decoder',d?'译码完成 '+d.completed+' 块，未完成 '+d.not_completed+' 块。BLER '+fmt(d.bler)+'，BER '+fmt(d.ber)+'。':'该配方不执行数据译码。');
+ const joint=g.protocol==='nr_pusch_joint';
+ el('spatial').hidden=!joint;
+ set('spatialGuide',joint?'最小 σ 比值取全部接收帧和频点中最小的 σ 最小值 / σ 最大值。接近 0 时更难分离同时发送的用户。全零信道另计。此项使用真值，不参与译码。':'');
+ const field=key+'_nmse',q=el('search').value.toLowerCase();
+ const rows=D.points.filter(r=>r.group===group&&r.scene_id.toLowerCase().includes(q)).sort((a,b)=>(b[field]??-1)-(a[field]??-1));
+ const start=page*30,out=el('rows');out.replaceChildren();
+ for(const r of rows.slice(start,start+30)){
+   const tr=add(out,'tr');add(tr,'td',r.scene_id);add(tr,'td',r.received_frames);add(tr,'td',r.failed+' / '+r.total);
+   const cell=add(tr,'td');
+   if(r[field]!=null){const meter=add(cell,'span');meter.className='meter';add(meter,'i').style.width=(m.max_nmse?100*r[field]/m.max_nmse:0)+'%'}
+   add(cell,'span',fmt(r[field]));add(tr,'td',fmt(r.decoder_bler));
+   if(joint){
+     const td=add(tr,'td',fmt(r.spatial_min_ratio));
+     add(td,'small',' · 秩不足 '+r.spatial_rank_deficient_active+' / '+(r.spatial_matrices-r.spatial_silent)+' · 静默 '+r.spatial_silent)
+   }
+   add(add(tr,'td'),'a',D.details?'查看明细':'指标').href=r.path+(D.details?'/index.html':'/metrics.json');
+ }
+ el('prev').disabled=page===0;el('next').disabled=start+30>=rows.length;
+ set('range',rows.length?(start+1)+'–'+Math.min(start+30,rows.length)+' / '+rows.length:'无匹配场景')
+}
+for(const id of ['group','region','search'])el(id).oninput=()=>{page=0;render()};
+el('prev').onclick=()=>{page--;render()};el('next').onclick=()=>{page++;render()};render()
+</script></body></html>
