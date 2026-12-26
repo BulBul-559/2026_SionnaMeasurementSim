@@ -48,14 +48,18 @@ class TestCIRAdapter:
         assert np.all(cir.delays_s >= 0)
 
     @pytest.mark.parametrize("normalize_delays", [False, True])
-    def test_cir_and_cfr_share_delay_reference(self, normalize_delays):
+    @pytest.mark.parametrize("pattern", ["iso", "hw_dipole"])
+    def test_cir_and_cfr_share_delay_reference(self, normalize_delays, pattern):
         topology = load_topology_from_label(
             Path("tests/fixtures/scenes/test/test5.json"), max_bs=1, max_ue=1,
         )
         frequency = FrequencyGrid.from_center_bandwidth(3.5e9, 20e6, 8)
         result = run_sionna_rt_truth(
             topology,
-            AntennaSpec(),
+            AntennaSpec(
+                tx_pattern=pattern, rx_pattern=pattern,
+                tx_polarization="V", rx_polarization="V",
+            ),
             frequency,
             SionnaRTConfig(
                 scene_file=Path("tests/fixtures/scenes/test/scene.xml"),
@@ -72,6 +76,7 @@ class TestCIRAdapter:
         expected = absolute - absolute.min() if normalize_delays else absolute
         np.testing.assert_allclose(cir.delays_s[0][valid], expected, atol=1e-13)
 
+        assert np.any(np.abs(result.truth.cfr) > 0)
         offsets = frequency.frequencies_hz - frequency.center_frequency_hz
         phase = -2j * np.pi * cir.delays_s[0][..., None] * offsets
         reconstructed = (cir.coefficients[0][..., None] * np.exp(phase)).sum(axis=-2)
