@@ -48,8 +48,10 @@ class TestCIRAdapter:
         assert np.all(cir.delays_s >= 0)
 
     @pytest.mark.parametrize("normalize_delays", [False, True])
-    @pytest.mark.parametrize("pattern", ["iso", "hw_dipole"])
-    def test_cir_and_cfr_share_delay_reference(self, normalize_delays, pattern):
+    @pytest.mark.parametrize(
+        ("pattern", "side"), [("iso", 1), ("hw_dipole", 1), ("iso", 2)]
+    )
+    def test_cir_and_cfr_share_delay_reference(self, normalize_delays, pattern, side):
         topology = load_topology_from_label(
             Path("tests/fixtures/scenes/test/test5.json"), max_bs=1, max_ue=1,
         )
@@ -57,6 +59,8 @@ class TestCIRAdapter:
         result = run_sionna_rt_truth(
             topology,
             AntennaSpec(
+                tx_num_rows=side, tx_num_cols=side,
+                rx_num_rows=side, rx_num_cols=side,
                 tx_pattern=pattern, rx_pattern=pattern,
                 tx_polarization="V", rx_polarization="V",
             ),
@@ -73,6 +77,7 @@ class TestCIRAdapter:
         valid = cir.valid[0]
         absolute = result.path_table.tau_s[valid]
         assert absolute.size and absolute.min() > 0
+        # One device pair shares a delay reference across all antenna pairs.
         expected = absolute - absolute.min() if normalize_delays else absolute
         np.testing.assert_allclose(cir.delays_s[0][valid], expected, atol=1e-13)
 
