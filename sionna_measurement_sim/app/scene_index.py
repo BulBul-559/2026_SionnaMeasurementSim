@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import random
 import re
 import subprocess
@@ -12,21 +13,32 @@ import time
 import traceback
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree
 
 import yaml
 
+from sionna_measurement_sim import __version__
 from sionna_measurement_sim.config.loader import load_config
 from sionna_measurement_sim.config.mappers import to_domain_ranging_config
 from sionna_measurement_sim.config.schema import MeasurementConfig
 from sionna_measurement_sim.domain.array import ArraySpectrumConfig
 from sionna_measurement_sim.domain.link import LinkConfig as DomainLinkConfig
+from sionna_measurement_sim.domain.output_plan import build_rt_output_plan
+from sionna_measurement_sim.io.manifest import (
+    file_sha256,
+    json_sha256,
+    scene_input_digests,
+    write_manifest,
+)
 from sionna_measurement_sim.phy.impairments import ImpairmentConfig
 from sionna_measurement_sim.rt import truth_pipeline
 from sionna_measurement_sim.rt.truth_pipeline import RTTruthRunConfig
+from sionna_measurement_sim.runtime.devices import GPUAdmission
 from sionna_measurement_sim.visualization.config import VisualizationRunConfig
 
 _OUTPUT_RUN_CONFIG_NAME = "run_config.yaml"
@@ -170,6 +182,51 @@ def build_scene_index(
     )
 
 
+def _scene_run_name(entry: dict[str, Any]) -> str:
+    index = int(entry["index"])
+    scene_key = str(entry["scene_key"])
+    label = str(entry.get("label_tag") or _label_tag(str(entry.get("label_name", ""))))
+    return _safe_name(f"{index:06d}_{scene_key}_{label}_cfr_truth_srs64prb")
+
+
+@contextmanager
+def _scene_writer(root: Path, entries: list[dict[str, Any]]):
+    """Hold the same directory lock across reuse checks, workers, writes and receipts."""
+    import fcntl
+
+    root.mkdir(parents=True, exist_ok=True)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(f"scene index already active: {root}") from exc
+        # A second row can otherwise look like an interrupted first attempt before
+        # either worker has started. Compare the actual sanitized destinations.
+        # A root alias is safe because its target is locked. Aliases below
+        # the root could redirect a write into a different, unlocked run.
+        def check_target(path):
+            if path.is_symlink() or (path.is_file() and path.stat().st_nlink > 1):
+                raise ValueError(f"indirect scene output target: {path}")
+
+        for name in ("runs", "configs", "logs", "scene_index_run_manifest.jsonl",
+                     "scene_index_run_summary.json"):
+            check_target(root / name)
+        seen = set()
+        for entry in entries:
+            name = _scene_run_name(entry)
+            for folder, suffix in (("runs", ""), ("configs", ".yaml"), ("logs", ".log")):
+                target = root / folder / (name + suffix)
+                check_target(target)
+                target = target.resolve()
+                if target in seen:
+                    raise ValueError(f"duplicate scene output target: {target}")
+                seen.add(target)
+        yield
+    finally:
+        os.close(fd)
+
+
 def run_scene_index(
     *,
     index_path: Path,
@@ -199,9 +256,38 @@ def run_scene_index(
         entries = entries[:limit]
 
     output_root = Path(output_root)
+    with _scene_writer(output_root, entries):
+        return _run_scene_index_locked(
+            entries=entries,
+            index_path=index_path,
+            config_path=config_path,
+            output_root=output_root,
+            start_index=start_index,
+            limit=limit,
+            dry_run=dry_run,
+            skip_existing=skip_existing,
+            stop_on_failure=stop_on_failure,
+            pipeline_shards=pipeline_shards,
+            python_executable=python_executable,
+        )
+
+
+def _run_scene_index_locked(
+    *,
+    entries: list[dict[str, Any]],
+    index_path: Path,
+    config_path: Path,
+    output_root: Path,
+    start_index: int,
+    limit: int | None,
+    dry_run: bool,
+    skip_existing: bool,
+    stop_on_failure: bool,
+    pipeline_shards: bool,
+    python_executable: str | None,
+) -> SceneIndexRunResult:
     configs_dir = output_root / "configs"
     logs_dir = output_root / "logs"
-    output_root.mkdir(parents=True, exist_ok=True)
     configs_dir.mkdir(parents=True, exist_ok=True)
     logs_dir.mkdir(parents=True, exist_ok=True)
     template = _load_yaml_mapping(config_path)
@@ -317,14 +403,10 @@ def _run_one_scene_index_entry(
         output_root=output_root,
         logs_dir=logs_dir,
     )
-    run_manifest = plan.output_dir / "manifest" / "manifest.json"
-    if skip_existing and run_manifest.exists():
-        return {
-            **plan.base_entry,
-            "status": "skipped",
-            "finished_at": _utc_now(),
-            "returncode": 0,
-        }
+    if not dry_run or (skip_existing and plan.output_dir.exists()):
+        existing = _check_scene_reuse(plan, skip_existing=skip_existing)
+        if existing is not None:
+            return existing
 
     _write_scene_config(plan.scene_config, plan.generated_config_path)
     command = [
@@ -346,6 +428,7 @@ def _run_one_scene_index_entry(
             "command": command,
         }
 
+    _record_scene_attempt(plan)
     start = time.perf_counter()
     plan.run_log_path.parent.mkdir(parents=True, exist_ok=True)
     with plan.run_log_path.open("w", encoding="utf-8") as log:
@@ -356,6 +439,11 @@ def _run_one_scene_index_entry(
             check=False,
         )
     duration_s = time.perf_counter() - start
+    if process.returncode == 0:
+        try:
+            _seal_scene_run(plan)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return _scene_failure(plan, exc)
     status = "completed" if process.returncode == 0 else "failed"
     return {
         **plan.base_entry,
@@ -378,8 +466,7 @@ def _prepare_scene_run_plan(
 ) -> _SceneRunPlan:
     scene_key = str(entry["scene_key"])
     index = int(entry["index"])
-    label_tag = str(entry.get("label_tag") or _label_tag(str(entry.get("label_name", ""))))
-    run_name = _safe_name(f"{index:06d}_{scene_key}_{label_tag}_cfr_truth_srs64prb")
+    run_name = _scene_run_name(entry)
     scene_output_dir = output_root / "runs" / run_name
     scene_config_path = configs_dir / f"{run_name}.yaml"
     run_log_path = logs_dir / f"{run_name}.log"
@@ -405,6 +492,106 @@ def _prepare_scene_run_plan(
         output_dir=scene_output_dir,
         run_log_path=run_log_path,
     )
+
+
+def _scene_fingerprint(cfg: MeasurementConfig) -> str:
+    """Bind the resolved experiment and static scene dependencies, not GPU placement."""
+    settings = cfg.model_dump(mode="json", exclude={"debug", "visualization"})
+    output = settings["output"]
+    output.pop("root_dir")
+    sharding = output["sharding"]
+    for key in ("gpu_ids", "gpu_scheduler", "parallel_workers", "recycle_workers", "postprocess"):
+        sharding.pop(key, None)
+    settings["runtime"].pop("device", None)
+    plan = build_rt_output_plan(
+        profile=cfg.output.profile, products=cfg.output.products,
+        array_sources=cfg.array.spectrum.sources,
+    )
+    if not plan.requires_phy_observation and not plan.write_iq_link_library:
+        for key in ("phy", "impairments", "receiver", "noncooperative", "ranging"):
+            settings.pop(key, None)
+    inputs = scene_input_digests(Path(cfg.input.scene_file), Path(cfg.input.label_file))
+    return json_sha256({"producer": __version__, "settings": settings, "inputs": inputs})
+
+
+def _record_scene_attempt(plan: _SceneRunPlan) -> None:
+    write_manifest(
+        plan.output_dir / "scene_attempt.json",
+        {"experiment_sha256": plan.base_entry["experiment_sha256"]},
+    )
+
+
+def _scene_failure(plan: _SceneRunPlan, exc: Exception) -> dict[str, Any]:
+    return {
+        **plan.base_entry, "status": "failed", "finished_at": _utc_now(),
+        "returncode": 1, "error": str(exc),
+    }
+
+
+def _check_scene_reuse(plan: _SceneRunPlan, *, skip_existing: bool) -> dict[str, Any] | None:
+    """Check before replacing any effective config or starting a worker."""
+    try:
+        cfg = MeasurementConfig.model_validate(plan.scene_config)
+        sharding = cfg.output.sharding
+        directory = plan.output_dir / sharding.manifest_dir if sharding.enabled else plan.output_dir
+        manifest_path = directory / "manifest.json"
+        plan.base_entry["manifest_path"] = str(manifest_path)
+        plan.base_entry["experiment_sha256"] = _scene_fingerprint(cfg)
+        receipt = plan.output_dir / "scene_publication.json"
+        if not skip_existing or not plan.output_dir.exists():
+            return None
+        if not receipt.exists():
+            intent = plan.output_dir / "scene_attempt.json"
+            if intent.exists() and not manifest_path.exists():
+                previous = json.loads(intent.read_text(encoding="utf-8"))
+                if previous["experiment_sha256"] == plan.base_entry["experiment_sha256"]:
+                    # No published artifacts. Restart the entire interrupted scene.
+                    return None
+                raise ValueError(f"Changed inputs for interrupted run at {plan.output_dir}")
+            if manifest_path.exists() or (plan.output_dir / _OUTPUT_RUN_CONFIG_NAME).exists():
+                raise ValueError(
+                    f"Unverified scene run at {plan.output_dir}; use a new output root"
+                )
+            return None
+        saved = json.loads(receipt.read_text(encoding="utf-8"))
+        if saved.get("experiment_sha256") != plan.base_entry["experiment_sha256"]:
+            raise ValueError(f"Scene input or product mismatch at {plan.output_dir}")
+        if saved != _scene_receipt(plan):
+            raise ValueError(f"Changed scene manifest or artifacts at {plan.output_dir}")
+        plan.base_entry["manifest_sha256"] = saved["manifest_sha256"]
+        return {
+            **plan.base_entry, "status": "skipped", "finished_at": _utc_now(), "returncode": 0,
+        }
+    except (OSError, ValueError, KeyError, TypeError, ElementTree.ParseError) as exc:
+        return _scene_failure(plan, exc)
+
+
+def _scene_receipt(plan: _SceneRunPlan) -> dict[str, Any]:
+    path = Path(plan.base_entry["manifest_path"])
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    if manifest.get("scene_id") != plan.entry["scene_key"]:
+        raise ValueError(f"Wrong scene in {path}")
+    if manifest.get("sharding", {}).get("enabled"):
+        rows = manifest["results"]
+        if not rows or manifest["sharding"]["planned_shard_count"] < 1:
+            raise ValueError(f"Empty sharded scene manifest: {path}")
+        artifacts = {Path(row["result_h5"]) for row in rows}
+    else:
+        artifacts = {Path(manifest["results_h5"])}
+    return {
+        "experiment_sha256": plan.base_entry["experiment_sha256"],
+        "manifest_path": str(path.relative_to(plan.output_dir)),
+        "manifest_sha256": file_sha256(path),
+        "artifacts_sha256": {str(item): file_sha256(item) for item in artifacts},
+    }
+
+
+def _seal_scene_run(plan: _SceneRunPlan) -> None:
+    receipt = _scene_receipt(plan)
+    if _scene_fingerprint(load_config(plan.generated_config_path)) != receipt["experiment_sha256"]:
+        raise ValueError("Scene inputs changed during execution")
+    write_manifest(plan.output_dir / "scene_publication.json", receipt)
+    plan.base_entry["manifest_sha256"] = receipt["manifest_sha256"]
 
 
 def _write_scene_config(scene_config: dict[str, Any], path: Path) -> None:
@@ -446,19 +633,14 @@ def _run_scene_index_pipelined_shards(
                 output_root=output_root,
                 logs_dir=logs_dir,
             )
-            run_manifest = plan.output_dir / "manifest" / "manifest.json"
-            if skip_existing and run_manifest.exists():
+            existing = _check_scene_reuse(plan, skip_existing=skip_existing)
+            if existing is not None:
                 _write_scene_index_manifest_entry(
-                    manifest,
-                    {
-                        **plan.base_entry,
-                        "status": "skipped",
-                        "finished_at": _utc_now(),
-                        "returncode": 0,
-                        "pipeline_shards": True,
-                    },
-                    counts,
+                    manifest, {**existing, "pipeline_shards": True}, counts
                 )
+                if existing["status"] == "failed" and stop_on_failure:
+                    pending.clear()
+                    break
                 continue
 
             _write_scene_config(plan.scene_config, plan.generated_config_path)
@@ -466,6 +648,7 @@ def _run_scene_index_pipelined_shards(
             plan.config = _rt_run_config_from_measurement_config(measurement_config)
             plan.config = truth_pipeline._normalize_output_profile_config(plan.config)
             _validate_pipeline_shard_config(plan.config)
+            _record_scene_attempt(plan)
             _write_output_run_config(measurement_config, plan.output_dir)
             plan.shard_specs = truth_pipeline._build_shard_specs(plan.config)
             plan.shard_results = []
@@ -514,7 +697,7 @@ def _run_scene_index_pipelined_shards(
         summary_path=summary_path,
         total=sum(counts.values()),
         completed=counts.get("completed", 0),
-        failed=counts.get("failed", 0),
+        failed=sum(counts.get(s, 0) for s in ("failed", "cancelled", "interrupted")),
         skipped=counts.get("skipped", 0),
         planned=counts.get("planned", 0),
     )
@@ -534,16 +717,18 @@ def _run_pipeline_shard_scheduler(
     scheduler = getattr(sharding, "gpu_scheduler", None)
     threshold = float(getattr(scheduler, "free_memory_threshold", 0.6))
     scan_interval_s = float(getattr(scheduler, "scan_interval_s", 1.0))
-    configured_gpu_ids = [int(gpu_id) for gpu_id in getattr(sharding, "gpu_ids", [])]
-    candidate_gpu_ids = (
-        configured_gpu_ids
-        if configured_gpu_ids
-        else truth_pipeline._discover_cuda_gpu_ids()
-    )
-    if not candidate_gpu_ids:
-        raise RuntimeError(
-            "cross-scene shard pipeline requires configured or discoverable GPUs"
-        )
+    plan = truth_pipeline._device_plan(first_config)
+    candidate_gpu_ids = list(plan.gpu_ids)
+    admission = GPUAdmission(candidate_gpu_ids, scheduler)
+    for task in pending:
+        config = task.scene.config
+        if config is None or (
+            config.device != first_config.device
+            or config.require_gpu != first_config.require_gpu
+            or config.torch_deterministic != first_config.torch_deterministic
+            or config.output_sharding_config != sharding
+        ):
+            raise ValueError("Cross-scene workers require identical device and sharding policies")
     parallel_workers = int(getattr(sharding, "parallel_workers", 1))
     max_active_workers = min(max(parallel_workers, 1), len(candidate_gpu_ids), len(pending))
     active: dict[Any, tuple[_PipelineShardTask, int]] = {}
@@ -556,7 +741,7 @@ def _run_pipeline_shard_scheduler(
     max_pending_writes = truth_pipeline._max_pending_shard_writes(first_config)
 
     with (
-        truth_pipeline._new_shard_process_pool(max_active_workers, first_config) as executor,
+        truth_pipeline._new_shard_process_pool(max_active_workers, first_config, plan) as executor,
         ThreadPoolExecutor(max_workers=max_pending_writes) as writer_executor,
     ):
         while pending or active or pending_writes or active_writes:
@@ -575,7 +760,7 @@ def _run_pipeline_shard_scheduler(
                 scheduler_summary={
                     "enabled": True,
                     "cross_scene_pipeline": True,
-                    "candidate_gpu_ids": candidate_gpu_ids,
+                    **plan.summary(),
                     "free_memory_threshold": threshold,
                     "scan_interval_s": scan_interval_s,
                     "max_active_workers": max_active_workers,
@@ -595,7 +780,7 @@ def _run_pipeline_shard_scheduler(
                 scheduler_summary={
                     "enabled": True,
                     "cross_scene_pipeline": True,
-                    "candidate_gpu_ids": candidate_gpu_ids,
+                    **plan.summary(),
                     "free_memory_threshold": threshold,
                     "scan_interval_s": scan_interval_s,
                     "max_active_workers": max_active_workers,
@@ -616,18 +801,9 @@ def _run_pipeline_shard_scheduler(
                     candidate_gpu_ids
                 )
                 busy_gpu_ids = {gpu_id for _, gpu_id in active.values()}
-                available_gpu_ids = [
-                    gpu_id
-                    for gpu_id in candidate_gpu_ids
-                    if gpu_id not in busy_gpu_ids
-                    and free_ratios.get(gpu_id, 0.0) >= threshold
-                ]
-                if not available_gpu_ids:
+                gpu_id = admission.select(free_ratios, busy_gpu_ids)
+                if gpu_id is None:
                     break
-                gpu_id = min(
-                    available_gpu_ids,
-                    key=lambda item: (-free_ratios.get(item, 0.0), item),
-                )
                 task = pending.popleft()
                 scene = task.scene
                 if scene.failed:
@@ -652,7 +828,7 @@ def _run_pipeline_shard_scheduler(
             if active:
                 done, _ = wait(
                     list(active),
-                    timeout=scan_interval_s,
+                    timeout=admission.poll_interval(),
                     return_when=FIRST_COMPLETED,
                 )
                 if done:
@@ -667,7 +843,7 @@ def _run_pipeline_shard_scheduler(
                         scheduler_summary={
                             "enabled": True,
                             "cross_scene_pipeline": True,
-                            "candidate_gpu_ids": candidate_gpu_ids,
+                            **plan.summary(),
                             "free_memory_threshold": threshold,
                             "scan_interval_s": scan_interval_s,
                             "max_active_workers": max_active_workers,
@@ -683,7 +859,7 @@ def _run_pipeline_shard_scheduler(
 
             if pending and not scheduled_this_scan:
                 wait_count += 1
-                time.sleep(scan_interval_s)
+                time.sleep(admission.poll_interval())
                 continue
 
             if pending_writes:
@@ -711,7 +887,7 @@ def _run_pipeline_shard_scheduler(
                         scheduler_summary={
                             "enabled": True,
                             "cross_scene_pipeline": True,
-                            "candidate_gpu_ids": candidate_gpu_ids,
+                            **plan.summary(),
                             "free_memory_threshold": threshold,
                             "scan_interval_s": scan_interval_s,
                             "max_active_workers": max_active_workers,
@@ -725,7 +901,7 @@ def _run_pipeline_shard_scheduler(
     return {
         "enabled": True,
         "cross_scene_pipeline": True,
-        "candidate_gpu_ids": candidate_gpu_ids,
+        **plan.summary(),
         "free_memory_threshold": threshold,
         "scan_interval_s": scan_interval_s,
         "max_active_workers": max_active_workers,
@@ -779,7 +955,12 @@ def _collect_completed_pipeline_shards(
                 scene.pending_write_count += 1
             scene.completed_shard_count += 1
         if _pipeline_scene_ready_to_finalize(scene):
+            already_failed = scene.failed
             _finalize_pipeline_scene(scene, manifest, counts, scheduler_summary)
+            if scene.failed and not already_failed:
+                failed_scene_count += 1
+                if stop_on_failure:
+                    pending.clear()
     return failed_scene_count
 
 
@@ -852,18 +1033,23 @@ def _collect_completed_pipeline_writes(
                 )
                 scene.pending_write_count = max(scene.pending_write_count - 1, 0)
         if _pipeline_scene_ready_to_finalize(scene):
+            already_failed = scene.failed
             _finalize_pipeline_scene(scene, manifest, counts, scheduler_summary)
+            if scene.failed and not already_failed:
+                failed_scene_count += 1
+                if stop_on_failure:
+                    pending.clear()
     return failed_scene_count
 
 
 def _pipeline_scene_ready_to_finalize(scene: _SceneRunPlan) -> bool:
-    if scene.finalized:
+    if scene.finalized or scene.pending_write_count or scene.active_shard_count:
         return False
-    if scene.pending_write_count > 0:
-        return False
-    if scene.failed:
-        return scene.active_shard_count == 0
-    return scene.completed_shard_count >= scene.planned_shard_count
+    return scene.failed or (
+        0 < scene.planned_shard_count
+        == scene.scheduled_shard_count
+        == scene.completed_shard_count
+    )
 
 
 def _remove_pending_scene_tasks(
@@ -885,28 +1071,48 @@ def _finalize_pipeline_scene(
         return
     started = scene.started_perf if scene.started_perf is not None else scene.queued_perf
     duration_s = time.perf_counter() - started if started else 0.0
-    if scene.failed:
-        _write_pipeline_scene_log(scene, status="failed")
-        _write_scene_index_manifest_entry(
-            manifest,
-            {
-                **scene.base_entry,
-                "status": "failed",
-                "finished_at": _utc_now(),
-                "returncode": 1,
-                "duration_s": duration_s,
-                "pipeline_shards": True,
-                "planned_shard_count": scene.planned_shard_count,
-                "scheduled_shard_count": scene.scheduled_shard_count,
-                "completed_shard_count": scene.completed_shard_count,
-                "error": scene.error,
-            },
-            counts,
-        )
-        scene.finalized = True
-        return
+    status = "failed"
+    if not scene.failed:
+        if not _pipeline_scene_ready_to_finalize(scene):
+            status = "interrupted" if scene.scheduled_shard_count else "cancelled"
+            scene.failed = True
+            scene.error = "Incomplete shard plan or outstanding writes at scheduler shutdown"
+        else:
+            try:
+                _publish_pipeline_scene(scene, scheduler_summary, started)
+            except Exception as exc:  # Preserve the failure in the scene log.
+                scene.failed = True
+                scene.error = str(exc)
+                scene.traceback_text = traceback.format_exc()
+            else:
+                status = "completed"
 
-    if scene.config is None or scene.shard_specs is None:
+    _write_pipeline_scene_log(scene, status=status)
+    _write_scene_index_manifest_entry(
+        manifest,
+        {
+            **scene.base_entry,
+            "status": status,
+            "finished_at": _utc_now(),
+            "returncode": int(scene.failed),
+            "duration_s": duration_s,
+            "pipeline_shards": True,
+            "planned_shard_count": scene.planned_shard_count,
+            "scheduled_shard_count": scene.scheduled_shard_count,
+            "completed_shard_count": scene.completed_shard_count,
+            **({"error": scene.error} if scene.failed else {}),
+        },
+        counts,
+    )
+    scene.finalized = True
+
+
+def _publish_pipeline_scene(
+    scene: _SceneRunPlan, scheduler_summary: dict[str, object], started: float
+) -> None:
+    if not scene.shard_specs or len(scene.shard_specs) != scene.planned_shard_count:
+        raise ValueError("Shard plan size does not match the expected count")
+    if scene.config is None:
         raise ValueError("pipeline scene cannot finalize without config and shard specs")
     shard_results = scene.shard_results or []
     shard_attempts = scene.shard_attempts or []
@@ -926,23 +1132,7 @@ def _finalize_pipeline_scene(
         scheduler_runtime=scene_runtime,
         phase="sharded_run_full_scene_index_pipeline",
     )
-    _write_pipeline_scene_log(scene, status="completed")
-    _write_scene_index_manifest_entry(
-        manifest,
-        {
-            **scene.base_entry,
-            "status": "completed",
-            "finished_at": _utc_now(),
-            "returncode": 0,
-            "duration_s": duration_s,
-            "pipeline_shards": True,
-            "planned_shard_count": scene.planned_shard_count,
-            "scheduled_shard_count": scene.scheduled_shard_count,
-            "completed_shard_count": scene.completed_shard_count,
-        },
-        counts,
-    )
-    scene.finalized = True
+    _seal_scene_run(scene)
 
 
 def _write_scene_index_manifest_entry(
@@ -1016,6 +1206,7 @@ def _rt_run_config_from_measurement_config(cfg: MeasurementConfig) -> RTTruthRun
     imp = cfg.impairments
     impairment = ImpairmentConfig(
         random_seed=imp.impairment_seed,
+        awgn_enabled=imp.awgn.enabled,
         cfo_hz=imp.cfo.cfo_hz if imp.cfo.enabled else None,
         sfo_ppm=imp.sfo.sfo_ppm if imp.sfo.enabled else None,
         phase_offset_rad=(
@@ -1042,6 +1233,8 @@ def _rt_run_config_from_measurement_config(cfg: MeasurementConfig) -> RTTruthRun
         num_subcarriers=cfg.carrier.num_subcarriers,
         seed=cfg.runtime.seed,
         device=cfg.runtime.device,
+        require_gpu=cfg.runtime.require_gpu,
+        torch_deterministic=cfg.runtime.torch_deterministic,
         max_depth=cfg.rt.max_depth,
         los=cfg.rt.los,
         specular_reflection=cfg.rt.specular_reflection,

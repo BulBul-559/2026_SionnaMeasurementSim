@@ -51,4 +51,7 @@ class TestNRPUSCHIntegration:
             assert h5["waveform/standard"][()].decode() == "nr_pusch"
             assert h5["receiver/receiver_type"][()].decode() == "pusch_receiver"
             nmse = h5["evaluation/nmse_db"][()]
-            assert np.all(np.isfinite(nmse)), "nmse_db has non-finite values"
+            scored = h5["evaluation/metric_valid_mask"][()]
+            assert scored.any()
+            assert np.isfinite(nmse[scored]).all()
+            assert np.isnan(nmse[~scored]).all()

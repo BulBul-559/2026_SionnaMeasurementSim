@@ -4,6 +4,8 @@ import json
 from collections import Counter
 from pathlib import Path
 
+import h5py
+import pytest
 import yaml
 
 from sionna_measurement_sim.app import scene_index as scene_index_module
@@ -204,15 +206,21 @@ def test_run_scene_index_pipeline_shards_fills_free_gpus_across_scenes(
             return _ImmediateFuture(fn(config, spec, gpu_id))
 
     def fake_run(config, spec, gpu_id):
-        del config
         shard_id = spec.shard_id or f"{spec.shard_index:03d}"
+        path = config.output_dir / f"result_{shard_id}.h5"
+        with h5py.File(path, "w") as h5:
+            h5["shard/global_tx_indices"] = [int(spec.ue_start)]
+            h5["shard/global_rx_indices"] = [0]
         return {
             "results": [
                 {
                     "shard_id": shard_id,
                     "shard_index": spec.shard_index,
                     "global_ue_indices": [int(spec.ue_start)],
-                    "result_h5": "",
+                    "global_tx_indices": [int(spec.ue_start)],
+                    "global_rx_indices": [0],
+                    "global_bs_indices": [0],
+                    "result_h5": str(path),
                     "manifest": "",
                 }
             ],
@@ -226,10 +234,15 @@ def test_run_scene_index_pipeline_shards_fills_free_gpus_across_scenes(
             ],
         }
 
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setattr(
+        "sionna_measurement_sim.runtime.devices._inventory",
+        lambda: {i: f"GPU-{i}" for i in range(4)},
+    )
     monkeypatch.setattr(
         scene_index_module.truth_pipeline,
-        "ProcessPoolExecutor",
-        _ImmediateExecutor,
+        "_new_shard_process_pool",
+        lambda n, config, plan: _ImmediateExecutor(n),
     )
     monkeypatch.setattr(
         scene_index_module,
@@ -336,3 +349,81 @@ def _write_scene_fixture(tmp_path: Path, scene_key: str, *, ue: int) -> tuple[Pa
         encoding="utf-8",
     )
     return label_file, scene_file
+
+
+def _one_scene_args(root, keys):
+    index = root / "index.jsonl"
+    index.write_text(
+        "".join(
+            json.dumps(
+                dict(
+                    index=7,
+                    scene_key=key,
+                    label_tag="pilot",
+                    scene_file="scene.xml",
+                    label_file="points.json",
+                )
+            )
+            + "\n"
+            for key in keys
+        )
+    )
+    config = root / "template.yaml"
+    config.write_text("input: {}\noutput: {}\n")
+    return dict(index_path=index, config_path=config, output_root=root / "out")
+
+
+@pytest.mark.parametrize("second", ["room/7", "room?7"])
+@pytest.mark.parametrize("pipeline", [False, True])
+def test_reject_repeated_or_sanitized_scene_targets_before_writes(tmp_path, second, pipeline):
+    args = _one_scene_args(tmp_path, ["room/7", second])
+    with pytest.raises(ValueError, match="duplicate scene output target"):
+        run_scene_index(**args, pipeline_shards=pipeline)
+    assert not list(args["output_root"].iterdir())
+    # A selection containing only one of those rows still works after rejection.
+    result = run_scene_index(**args, limit=1, dry_run=True)
+    assert result.planned == 1
+
+
+def test_output_root_excludes_overlapping_runner_even_through_alias(tmp_path, monkeypatch):
+    args = _one_scene_args(tmp_path, ["room"])
+    root = args["output_root"]
+    alias = tmp_path / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    called = []
+
+    def attempted_writer(**kwargs):
+        called.append(True)
+        with pytest.raises(RuntimeError, match="scene index already active"):
+            run_scene_index(**(args | {"output_root": alias}), dry_run=True, skip_existing=False)
+        return {"status": "completed", "returncode": 0}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(scene_index_module, "_run_one_scene_index_entry", attempted_writer)
+        assert run_scene_index(**args).completed == 1
+    assert called == [True]
+    assert run_scene_index(**args, dry_run=True).planned == 1
+
+
+@pytest.mark.parametrize("name", ["configs", "runs", "logs", "scene_index_run_manifest.jsonl"])
+def test_scene_writer_rejects_redirected_outputs(tmp_path, name):
+    args = _one_scene_args(tmp_path, ["room"])
+    root = args["output_root"]
+    root.mkdir()
+    (root / name).symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(ValueError, match="indirect scene output target"):
+        run_scene_index(**args, dry_run=True)
+    assert not (tmp_path / "elsewhere").exists()
+
+
+def test_worker_failure_releases_output_root(tmp_path, monkeypatch):
+    args = _one_scene_args(tmp_path, ["room"])
+
+    def interrupt(**kwargs):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(scene_index_module, "_run_scene_index_pipelined_shards", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            run_scene_index(**args, pipeline_shards=True)
+    assert run_scene_index(**args, dry_run=True).planned == 1

@@ -1,16 +1,11 @@
 import json
-from pathlib import Path
 
 import h5py
-import pytest
 
 
 class TestCalibrationPipeline:
-    def test_observation_output_includes_calibration_group(self):
-        output_dir = Path("outputs/phase7_calibration")
-        results_h5 = output_dir / "results.h5"
-        if not results_h5.exists():
-            pytest.skip("Phase 7 calibration output not yet generated")
+    def test_observation_output_includes_calibration_group(self, rt_calibration_dir):
+        results_h5 = rt_calibration_dir / "results.h5"
         with h5py.File(results_h5, "r") as h5:
             assert "calibration" in h5
             cg = h5["calibration"]
@@ -18,11 +13,8 @@ class TestCalibrationPipeline:
             fitted = json.loads(cg["fitted_parameters"][()].decode())
             assert "correction_mode" in fitted
 
-    def test_manifest_includes_diagnostics(self):
-        output_dir = Path("outputs/phase7_calibration")
-        manifest_path = output_dir / "manifest.json"
-        if not manifest_path.exists():
-            pytest.skip("Phase 7 calibration output not yet generated")
+    def test_manifest_includes_diagnostics(self, rt_calibration_dir):
+        manifest_path = rt_calibration_dir / "manifest.json"
         with open(manifest_path) as f:
             manifest = json.load(f)
         assert "diagnostics" in manifest
@@ -49,11 +41,8 @@ class TestCalibrationDomain:
 
 
 class TestDiagnosticsSmoke:
-    def test_diagnostics_from_phase7_manifest(self):
-        output_dir = Path("outputs/phase7_calibration")
-        manifest_path = output_dir / "manifest.json"
-        if not manifest_path.exists():
-            pytest.skip("Phase 7 calibration output not yet generated")
+    def test_diagnostics_from_phase7_manifest(self, rt_calibration_dir):
+        manifest_path = rt_calibration_dir / "manifest.json"
         with open(manifest_path) as f:
             manifest = json.load(f)
         diag = manifest["diagnostics"]

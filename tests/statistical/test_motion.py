@@ -1,35 +1,32 @@
 """Phase 6 statistical tests for Doppler and motion."""
 
-from pathlib import Path
-
 import h5py
 import numpy as np
 import pytest
 
 
 class TestStaticDoppler:
-    def test_static_scene_yields_zero_doppler(self):
+    def test_static_scene_yields_zero_doppler(self, rt_static_h5):
         """Without velocity, Sionna RT must not produce Doppler shifts."""
-        results_path = Path("outputs/phase3_paths/results.h5")
-        if not results_path.exists():
-            pytest.skip("Phase 3 output not available")
-        with h5py.File(results_path, "r") as h5:
+        with h5py.File(rt_static_h5, "r") as h5:
             doppler = h5["paths/samples/doppler_hz"][()]
             assert np.all(np.isfinite(doppler))
             assert float(np.max(np.abs(doppler))) < 1e-3
 
 
 class TestMovingDoppler:
-    def test_moving_tx_yields_nonzero_doppler(self):
+    def test_moving_tx_yields_nonzero_doppler(self, rt_moving_h5, legacy_rt_outputs):
         """Configured velocity must produce non-zero path Doppler."""
-        results_path = Path("outputs/e2e_doppler_test/results.h5")
-        if not results_path.exists():
-            pytest.skip("Doppler output not available; run e2e with velocity")
-        with h5py.File(results_path, "r") as h5:
+        with h5py.File(rt_moving_h5, "r") as h5:
             doppler = h5["paths/samples/doppler_hz"][()]
             assert np.any(np.abs(doppler) > 1e-6), (
                 "Non-zero velocity must produce non-zero Doppler"
             )
+            if legacy_rt_outputs is None:
+                # The first UE approaches the BS at 1 m/s. Reflections can have either sign.
+                los = h5["paths/samples/path_type"][()] == b"los"
+                assert np.any(los)
+                np.testing.assert_allclose(doppler[los], 3.5e9 / 299_792_458, rtol=1e-5)
 
 
 class TestMotionTimestampMonotonic:
@@ -53,11 +50,8 @@ class TestMotionTimestampMonotonic:
 
 
 class TestDopplerFieldPresence:
-    def test_doppler_hz_field_exists_and_finite(self):
-        results_path = Path("outputs/phase3_paths/results.h5")
-        if not results_path.exists():
-            pytest.skip("Phase 3 output not available")
-        with h5py.File(results_path, "r") as h5:
+    def test_doppler_hz_field_exists_and_finite(self, rt_static_h5):
+        with h5py.File(rt_static_h5, "r") as h5:
             doppler = h5["paths/samples/doppler_hz"]
             assert doppler is not None
             assert np.all(np.isfinite(doppler[()]))

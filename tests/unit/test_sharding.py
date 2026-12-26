@@ -5,6 +5,7 @@ from pathlib import Path
 
 import h5py
 import numpy as np
+import pytest
 
 from sionna_measurement_sim.config.schema import (
     OutputBundleConfig,
@@ -205,6 +206,49 @@ def test_retryable_shard_error_classification_uses_exception_chain():
     assert retry_error == "cuda_oom"
 
 
+def test_retry_classifier_does_not_split_scenes_on_substrings_or_hidden_errors():
+    classify = truth_pipeline._classify_retryable_shard_error
+    assert classify(ValueError("missing bedroom-002.xml")) is None
+    assert classify(ValueError("invalid room coordinate")) is None
+    assert classify(RuntimeError("CUDA OOM: allocation failed")) == "cuda_oom"
+    assert classify(RuntimeError("CUDA_ERROR_OUT_OF_MEMORY")) == "cuda_oom"
+    try:
+        try:
+            raise RuntimeError("CUDA out of memory")
+        except RuntimeError:
+            raise ValueError("bad label") from None
+    except ValueError as exc:
+        assert classify(exc) is None
+
+
+def test_fixed_shards_bound_queued_results_and_keep_device_assignment():
+    from concurrent.futures import Future
+    from weakref import WeakSet
+
+    live = WeakSet()
+    submitted = []
+
+    class ImmediatePool:
+        def submit(self, fn, config, spec, gpu_id):
+            submitted.append((spec, gpu_id))
+            task = Future()
+            task.set_result(spec)
+            live.add(task)
+            return task
+
+    outcomes = truth_pipeline._fixed_shard_outcomes(
+        None, list(range(25)), ImmediatePool(), 2, [4, 7]
+    )
+    seen = []
+    for item in outcomes:
+        assert len(live) <= 2
+        assert len(submitted) <= len(seen) + 2
+        seen.append(item)
+    assert sorted(seen) == list(range(25))
+    assert sorted(submitted) == [(i, [4, 7][i % 2]) for i in range(25)]
+    assert not live
+
+
 def test_sharded_pipeline_fallback_writes_results_and_manifest_dirs(
     tmp_path: Path,
     monkeypatch,
@@ -228,7 +272,11 @@ def test_sharded_pipeline_fallback_writes_results_and_manifest_dirs(
             )
         result_path = config.output_dir / config.hdf5_filename
         result_path.parent.mkdir(parents=True, exist_ok=True)
-        result_path.write_bytes(b"fake hdf5")
+        with h5py.File(result_path, "w") as h5:
+            h5["shard/global_tx_indices"] = list(
+                range(spec.ue_start, spec.ue_start + spec.ue_count)
+            )
+            h5["shard/global_rx_indices"] = [0, 1]
         return result_path
 
     monkeypatch.setattr(
@@ -484,7 +532,7 @@ def test_bundled_sharded_pipeline_writes_appendable_h5_and_manifest(
             label_file=label_path,
             scene_file=tmp_path / "scene.xml",
             output_dir=output_dir,
-            max_bs=2,
+            max_bs=1,
             max_ue=3,
             output_sharding_config=OutputShardingConfig(
                 enabled=True,
@@ -533,6 +581,15 @@ def test_bundled_sharded_pipeline_writes_appendable_h5_and_manifest(
         np.testing.assert_allclose(h5["channel/truth/cfr"][1], np.complex64(2.0))
         np.testing.assert_array_equal(h5["bundle/shard_offsets"][()], [[0, 1], [1, 1]])
         assert h5["channel/truth/cfr"].maxshape[0] is None
+
+    from sionna_measurement_sim.io.manifest import _verify_bundles
+
+    with pytest.raises(ValueError, match="duplicate bundle"):
+        _verify_bundles(manifest["results"][:-1], manifest["bundles"], 1, "ue")
+    with h5py.File(first_bundle, "r+") as h5:
+        h5["bundle/global_ue_indices"][1] = 0
+    with pytest.raises(ValueError, match="fragment identities"):
+        _verify_bundles(manifest["results"], manifest["bundles"], 1, "ue")
 
 
 def test_bundled_sharded_pipeline_keeps_fallback_children_in_current_bundle(
@@ -640,7 +697,7 @@ def test_bundled_sharded_pipeline_keeps_fallback_children_in_current_bundle(
             label_file=label_path,
             scene_file=tmp_path / "scene.xml",
             output_dir=output_dir,
-            max_bs=2,
+            max_bs=1,
             max_ue=4,
             output_sharding_config=OutputShardingConfig(
                 enabled=True,
@@ -812,7 +869,10 @@ def test_bundled_sharded_pipeline_partitions_bundles_by_worker(
         "_run_rt_truth_pipeline_single_impl",
         fake_prepare,
     )
-    monkeypatch.setattr(truth_pipeline, "ProcessPoolExecutor", _ImmediateExecutor)
+    monkeypatch.setattr(
+        truth_pipeline, "_new_shard_process_pool",
+        lambda n, config, plan: _ImmediateExecutor(n),
+    )
     monkeypatch.setattr(truth_pipeline, "as_completed", lambda futures: list(futures))
 
     result_dir = truth_pipeline.run_sharded_rt_truth_pipeline(
@@ -820,7 +880,7 @@ def test_bundled_sharded_pipeline_partitions_bundles_by_worker(
             label_file=label_path,
             scene_file=tmp_path / "scene.xml",
             output_dir=output_dir,
-            max_bs=2,
+            max_bs=1,
             max_ue=6,
             output_sharding_config=OutputShardingConfig(
                 enabled=True,
@@ -840,8 +900,8 @@ def test_bundled_sharded_pipeline_partitions_bundles_by_worker(
     assert result_dir == output_dir
     assert executor_max_workers == [2]
     assert submitted_workers == [
-        (0, [0, 1, 2], 0),
-        (1, [3, 4, 5], 1),
+        (0, [0, 1, 2], None),
+        (1, [3, 4, 5], None),
     ]
     manifest = json.loads(
         (output_dir / "manifest" / "manifest.json").read_text(encoding="utf-8")
@@ -936,17 +996,8 @@ def test_sharded_pipeline_dynamic_gpu_scheduler_waits_for_free_memory(
         spec: truth_pipeline.ShardSpec,
         gpu_id: int | None,
     ):
-        del config
         return {
-            "results": [
-                {
-                    "shard_id": spec.shard_id or f"{spec.shard_index:03d}",
-                    "shard_index": spec.shard_index,
-                    "global_ue_indices": [int(spec.ue_start)],
-                    "result_h5": "",
-                    "manifest": "",
-                }
-            ],
+            "results": [_mock_result(config.output_dir, int(spec.ue_start))],
             "attempts": [
                 {
                     "shard_id": spec.shard_id or f"{spec.shard_index:03d}",
@@ -957,7 +1008,15 @@ def test_sharded_pipeline_dynamic_gpu_scheduler_waits_for_free_memory(
             ],
         }
 
-    monkeypatch.setattr(truth_pipeline, "ProcessPoolExecutor", _ImmediateExecutor)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2")
+    monkeypatch.setattr(
+        "sionna_measurement_sim.runtime.devices._inventory",
+        lambda: {i: f"GPU-{i}" for i in range(3)},
+    )
+    monkeypatch.setattr(
+        truth_pipeline, "_new_shard_process_pool",
+        lambda n, config, plan: _ImmediateExecutor(n),
+    )
     monkeypatch.setattr(
         truth_pipeline,
         "wait",
@@ -1065,17 +1124,19 @@ def test_dynamic_gpu_scheduler_collects_async_writer_results(tmp_path: Path, mon
 
     def fake_materialize(pending: truth_pipeline.PendingShardWrite):
         return {
-            "result": {
-                "shard_id": pending.shard_id,
-                "shard_index": int(pending.attempt["shard_index"]),
-                "global_ue_indices": [int(pending.attempt["shard_index"])],
-                "result_h5": f"result_{pending.shard_id}.h5",
-                "manifest": f"manifest_{pending.shard_id}.json",
-            },
+            "result": _mock_result(pending.config.output_dir, int(pending.attempt["shard_index"])),
             "attempt": {**pending.attempt, "status": "succeeded"},
         }
 
-    monkeypatch.setattr(truth_pipeline, "ProcessPoolExecutor", _ImmediateExecutor)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2")
+    monkeypatch.setattr(
+        "sionna_measurement_sim.runtime.devices._inventory",
+        lambda: {i: f"GPU-{i}" for i in range(3)},
+    )
+    monkeypatch.setattr(
+        truth_pipeline, "_new_shard_process_pool",
+        lambda n, config, plan: _ImmediateExecutor(n),
+    )
     monkeypatch.setattr(
         truth_pipeline,
         "wait",
@@ -1134,6 +1195,23 @@ def test_dynamic_gpu_scheduler_collects_async_writer_results(tmp_path: Path, mon
         .splitlines()
     ]
     assert [item["status"] for item in attempts] == ["succeeded", "succeeded"]
+
+
+def _mock_result(output_dir: Path, index: int) -> dict:
+    path = output_dir / f"result_{index:03d}.h5"
+    with h5py.File(path, "w") as h5:
+        h5["shard/global_tx_indices"] = [index]
+        h5["shard/global_rx_indices"] = [0, 1]
+    return {
+        "shard_id": f"{index:03d}",
+        "shard_index": index,
+        "global_ue_indices": [index],
+        "global_tx_indices": [index],
+        "global_rx_indices": [0, 1],
+        "global_bs_indices": [0, 1],
+        "result_h5": str(path),
+        "manifest": "",
+    }
 
 
 def _write_label(tmp_path: Path) -> Path:

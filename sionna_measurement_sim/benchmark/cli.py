@@ -6,15 +6,6 @@ import argparse
 from pathlib import Path
 from typing import Any
 
-from sionna_measurement_sim.benchmark.runner import (
-    BenchmarkOptions,
-    run_readback_benchmark,
-    run_rt_benchmark,
-    run_sharding_benchmark,
-    run_spectrum_benchmark,
-    run_write_benchmark,
-)
-
 
 def add_benchmark_parser(subparsers: argparse._SubParsersAction) -> None:
     """Register benchmark subcommands under the main CLI."""
@@ -33,6 +24,15 @@ def add_benchmark_parser(subparsers: argparse._SubParsersAction) -> None:
 
 def run_benchmark_from_args(args: argparse.Namespace) -> Path:
     """Dispatch parsed benchmark CLI arguments."""
+
+    from sionna_measurement_sim.benchmark.runner import (
+        BenchmarkOptions,
+        run_readback_benchmark,
+        run_rt_benchmark,
+        run_sharding_benchmark,
+        run_spectrum_benchmark,
+        run_write_benchmark,
+    )
 
     options = BenchmarkOptions(
         output_dir=Path(args.output_dir),
@@ -309,9 +309,7 @@ def _spectrum_parameters(args: argparse.Namespace) -> dict[str, Any]:
         "snapshots": args.snapshots,
         "zenith_bins": args.zenith_bins,
         "azimuth_bins": args.azimuth_bins,
-        "sources": tuple(
-            source.strip() for source in args.sources.split(",") if source.strip()
-        ),
+        "sources": tuple(source.strip() for source in args.sources.split(",") if source.strip()),
         "link_chunk_size": args.link_chunk_size,
     }
 

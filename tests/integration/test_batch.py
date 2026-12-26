@@ -58,10 +58,8 @@ class TestBatchDomain:
 
 
 class TestBatchOutput:
-    def test_batch_manifest_exists(self):
-        manifest_path = Path("outputs/phase8_batch/batch_manifest.json")
-        if not manifest_path.exists():
-            pytest.skip("Phase 8 batch output not yet generated")
+    def test_batch_manifest_exists(self, rt_batch_dir):
+        manifest_path = rt_batch_dir / "batch_manifest.json"
         with open(manifest_path) as f:
             manifest = json.load(f)
         assert manifest["batching"]["enabled"]
@@ -70,24 +68,27 @@ class TestBatchOutput:
         assert manifest["batching"]["failed_batches"] == 0
         assert len(manifest["batches"]) == 2
 
-    def test_each_batch_h5_valid(self):
+    def test_each_batch_h5_valid(self, rt_batch_dir, legacy_rt_outputs):
         from sionna_measurement_sim.io.schema_validator import validate_hdf5_contract
 
         for i in range(2):
-            results_h5 = Path(f"outputs/phase8_batch/batch_{i:03d}/results.h5")
-            if not results_h5.exists():
-                pytest.skip(f"Batch {i} output not yet generated")
+            results_h5 = rt_batch_dir / f"batch_{i:03d}/results.h5"
             with h5py.File(results_h5, "r") as h5:
-                if "derived" not in h5:
+                if legacy_rt_outputs is not None and "derived" not in h5:
                     pytest.skip(f"Batch {i} output uses a pre-derived schema")
             validate_hdf5_contract(results_h5)
 
-    def test_batch_manifest_matches_output(self):
-        manifest_path = Path("outputs/phase8_batch/batch_manifest.json")
-        if not manifest_path.exists():
-            pytest.skip("Phase 8 batch output not yet generated")
+    def test_batch_manifest_matches_output(self, rt_batch_dir, legacy_rt_outputs):
+        manifest_path = rt_batch_dir / "batch_manifest.json"
         with open(manifest_path) as f:
             manifest = json.load(f)
-        for batch_entry in manifest["batches"]:
+        for i, batch_entry in enumerate(manifest["batches"]):
             results_h5 = Path(batch_entry["results_h5"])
-            assert results_h5.exists(), f"Missing: {results_h5}"
+            relative = Path(f"batch_{i:03d}/results.h5")
+            if legacy_rt_outputs is not None:
+                # Relocated archives can retain paths from the original machine.
+                assert results_h5.parts[-2:] == relative.parts
+                results_h5 = rt_batch_dir / relative
+            else:
+                assert results_h5 == rt_batch_dir / relative
+            assert results_h5.is_file(), f"Missing: {results_h5}"

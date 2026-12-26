@@ -4,19 +4,17 @@ from __future__ import annotations
 
 import gc
 import json
-import multiprocessing as mp
-import os
-import subprocess
+import re
+import stat
 import time
-import traceback
 from collections import deque
 from concurrent.futures import (
     FIRST_COMPLETED,
-    ProcessPoolExecutor,
     ThreadPoolExecutor,
     as_completed,
     wait,
 )
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +26,7 @@ from sionna_measurement_sim.adapters.sionna_rt.rt_solver import (
     SionnaRTConfig,
     run_sionna_rt_truth,
 )
+from sionna_measurement_sim.config.schema import relative_output_path, validate_output_pattern
 from sionna_measurement_sim.domain.antenna import AntennaSpec
 from sionna_measurement_sim.domain.array import ArraySpectrumConfig
 from sionna_measurement_sim.domain.derived import build_derived_labels
@@ -86,6 +85,18 @@ from sionna_measurement_sim.phy.modules import PHYContext, get_phy_module
 from sionna_measurement_sim.preflight.system import collect_basic_environment
 from sionna_measurement_sim.ranging.config import RangingConfig
 from sionna_measurement_sim.ranging.runner import run_ranging_observation
+from sionna_measurement_sim.runtime.devices import (
+    DevicePlan,
+    DevicePool,
+    GPUAdmission,
+    current_device_report,
+    require_worker_device,
+    resolve_device_plan,
+    run_on_device,
+)
+from sionna_measurement_sim.runtime.devices import (
+    query_gpu_free_memory_ratios as _query_gpu_free_memory_ratios,
+)
 from sionna_measurement_sim.visualization.config import VisualizationRunConfig
 from sionna_measurement_sim.visualization.radio_map import (
     RadioMapRenderConfig,
@@ -185,6 +196,8 @@ class RTTruthRunConfig:
     noncooperative_config: Any | None = None
     ranging_config: RangingConfig = field(default_factory=RangingConfig)
     visualization_config: VisualizationRunConfig = field(default_factory=VisualizationRunConfig)
+    require_gpu: bool = False
+    torch_deterministic: bool = False
 
 
 @dataclass(frozen=True)
@@ -205,6 +218,7 @@ class PreparedShardOutput:
     diagnostics: DiagnosticsReport | None = None
     ranging: Any | None = None
     batching_stats: dict[str, object] = field(default_factory=dict)
+    device_report: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -226,15 +240,64 @@ def run_rt_truth_pipeline(config: RTTruthRunConfig) -> Path:
         raise ValueError(msg)
     if _should_run_sharded(config):
         return run_sharded_rt_truth_pipeline(config)
-    return _run_rt_truth_pipeline_single(config)
+    return _run_single_on_device(config)
 
 
-def _normalize_output_profile_config(config: RTTruthRunConfig) -> RTTruthRunConfig:
+def _device_plan(config: RTTruthRunConfig) -> DevicePlan:
+    sharding = config.output_sharding_config
+    return resolve_device_plan(
+        config.device,
+        gpu_ids=getattr(sharding, "gpu_ids", ()) if getattr(sharding, "enabled", False) else (),
+        require_gpu=config.require_gpu,
+        torch_deterministic=config.torch_deterministic,
+        min_gpus=getattr(getattr(sharding, "gpu_scheduler", None), "min_gpus", 1),
+    )
+
+
+def _run_single_on_device(config: RTTruthRunConfig) -> Path:
+    _check_output_target(
+        config.output_dir, relative_output_path(config.hdf5_filename, "output.hdf5_filename")
+    )
+    plan = _device_plan(config)
+    return run_on_device(
+        plan, _run_rt_truth_pipeline_single,
+        replace(config, device="cuda:0" if plan.devices else "cpu"),
+    )
+
+
+def _worker_config(config: RTTruthRunConfig, gpu_id: int | None) -> RTTruthRunConfig:
+    return replace(config, device=require_worker_device(config.device, gpu_id))
+
+
+def _rt_device_report(config: RTTruthRunConfig) -> dict[str, object]:
+    import mitsuba as mi
+
+    report = current_device_report()
+    require_worker_device(config.device, report["physical_gpu_id"])
+    target = "llvm" if config.device == "cpu" else "cuda"
+    if mi.variant() is None:
+        mi.set_variant(f"{target}_ad_mono_polarized")
+    backend = mi.variant()
+    if not backend.startswith(target + "_"):
+        raise RuntimeError(f"RT backend {backend} conflicts with {config.device}")
+    return {**report, "rt_backend": backend}
+
+
+def _rt_output_plan(config: RTTruthRunConfig) -> RTOutputPlan:
     plan = config.output_plan or build_rt_output_plan(
         config.output_profile,
         products=config.output_products,
         array_sources=config.spectrum_config.sources,
     )
+    # The legacy PUSCH implementation resamples CIR on its PHY grid. The
+    # intermediate need not be persisted when the caller only wants observations.
+    if config.phy_standard == "nr_pusch" and plan.requires_phy_observation and not plan.compute_cir:
+        return replace(plan, compute_cir=True)
+    return plan
+
+
+def _normalize_output_profile_config(config: RTTruthRunConfig) -> RTTruthRunConfig:
+    plan = _rt_output_plan(config)
     updates: dict[str, object] = {
         "output_profile": plan.profile,
         "output_plan": plan,
@@ -456,7 +519,7 @@ def run_sharded_rt_truth_pipeline(config: RTTruthRunConfig) -> Path:
 
     sharding = config.output_sharding_config
     if sharding is None or not getattr(sharding, "enabled", False):
-        return _run_rt_truth_pipeline_single(config)
+        return _run_single_on_device(config)
     if bool(getattr(getattr(sharding, "bundle", None), "enabled", False)):
         return run_bundled_sharded_rt_truth_pipeline(config)
 
@@ -474,12 +537,15 @@ def run_sharded_rt_truth_pipeline(config: RTTruthRunConfig) -> Path:
         max(int(getattr(sharding, "parallel_workers", 1)), 1),
         shard_count,
     )
-    gpu_ids = [int(gpu_id) for gpu_id in getattr(sharding, "gpu_ids", [])]
+    plan = _device_plan(config)
+    if plan.devices:
+        parallel_workers = min(parallel_workers, len(plan.devices))
+    gpu_ids = list(plan.gpu_ids[:parallel_workers])
     shard_results: list[dict[str, object]] = []
     shard_attempts: list[dict[str, object]] = []
     pending_writes: list[PendingShardWrite] = []
     active_writes: dict[object, PendingShardWrite] = {}
-    scheduler_runtime: dict[str, object] = {}
+    scheduler_runtime = plan.summary()
     max_pending_writes = _max_pending_shard_writes(config)
 
     if _dynamic_gpu_scheduler_enabled(config, sharding):
@@ -487,71 +553,44 @@ def run_sharded_rt_truth_pipeline(config: RTTruthRunConfig) -> Path:
             config,
             shard_specs,
             parallel_workers=parallel_workers,
-            configured_gpu_ids=gpu_ids,
+            plan=plan,
         )
         shard_results.extend(outcome["results"])
         shard_attempts.extend(outcome["attempts"])
         scheduler_runtime = dict(outcome.get("scheduler", {}))
-    elif parallel_workers <= 1:
-        with ThreadPoolExecutor(max_workers=max_pending_writes) as writer_executor:
-            for index, spec in enumerate(shard_specs):
-                gpu_id = gpu_ids[index % len(gpu_ids)] if gpu_ids else None
-                outcome = _run_shard_spec_with_fallback(config, spec, gpu_id)
-                _merge_shard_outcome(
-                    outcome,
-                    shard_results,
-                    shard_attempts,
-                    pending_writes,
-                )
-                _submit_pending_shard_writes(
-                    pending_writes,
-                    active_writes,
-                    writer_executor,
-                    max_active_writes=max_pending_writes,
-                )
-                _collect_completed_shard_write_futures(
-                    active_writes,
-                    shard_results,
-                    shard_attempts,
-                )
-            _drain_shard_writes(
-                pending_writes,
-                active_writes,
-                writer_executor,
-                shard_results,
-                shard_attempts,
-                max_active_writes=max_pending_writes,
-                poll_interval_s=1.0,
-            )
     else:
+        local = parallel_workers <= 1 and plan.local_cpu
         with (
-            _new_shard_process_pool(parallel_workers, config) as executor,
+            nullcontext() if local else _new_shard_process_pool(
+                parallel_workers, config, plan
+            ) as executor,
             ThreadPoolExecutor(max_workers=max_pending_writes) as writer_executor,
         ):
-            future_to_spec = {}
-            for index, spec in enumerate(shard_specs):
-                gpu_id = gpu_ids[index % len(gpu_ids)] if gpu_ids else None
-                future = executor.submit(_run_shard_spec_with_fallback, config, spec, gpu_id)
-                future_to_spec[future] = spec
-            for future in as_completed(future_to_spec):
-                outcome = future.result()
-                _merge_shard_outcome(
-                    outcome,
-                    shard_results,
-                    shard_attempts,
-                    pending_writes,
-                )
-                _submit_pending_shard_writes(
-                    pending_writes,
-                    active_writes,
-                    writer_executor,
-                    max_active_writes=max_pending_writes,
-                )
-                _collect_completed_shard_write_futures(
-                    active_writes,
-                    shard_results,
-                    shard_attempts,
-                )
+            for outcome in _fixed_shard_outcomes(
+                config, shard_specs, executor, parallel_workers, gpu_ids
+            ):
+                _merge_shard_outcome(outcome, shard_results, shard_attempts, pending_writes)
+                del outcome
+                # Wait for writer capacity before accepting another computed
+                # shard. A fallback result can contain several child writes.
+                while True:
+                    _submit_pending_shard_writes(
+                        pending_writes,
+                        active_writes,
+                        writer_executor,
+                        max_active_writes=max_pending_writes,
+                    )
+                    _collect_completed_shard_write_futures(
+                        active_writes, shard_results, shard_attempts
+                    )
+                    if len(active_writes) < max_pending_writes:
+                        if pending_writes:
+                            continue
+                        break
+                    done, _ = wait(active_writes, return_when=FIRST_COMPLETED)
+                    _collect_completed_shard_write_futures(
+                        active_writes, shard_results, shard_attempts, done
+                    )
             _drain_shard_writes(
                 pending_writes,
                 active_writes,
@@ -572,18 +611,45 @@ def run_sharded_rt_truth_pipeline(config: RTTruthRunConfig) -> Path:
     )
 
 
+def _fixed_shard_outcomes(config, shard_specs, executor, parallel_workers, gpu_ids):
+    """Bound retained compute results to one per worker, preserving GPU assignment."""
+    if executor is None:
+        for spec in shard_specs:
+            yield _run_shard_spec_with_fallback(config, spec, None)
+        return
+
+    active = {}
+
+    def submit(index):
+        if index < len(shard_specs):
+            gpu_id = gpu_ids[index % len(gpu_ids)] if gpu_ids else None
+            future = executor.submit(
+                _run_shard_spec_with_fallback, config, shard_specs[index], gpu_id
+            )
+            active[future] = index
+
+    for index in range(parallel_workers):
+        submit(index)
+    while active:
+        future = next(as_completed(active))
+        index = active.pop(future)
+        yield future.result()
+        del future
+        submit(index + parallel_workers)
+
+
 def run_bundled_sharded_rt_truth_pipeline(config: RTTruthRunConfig) -> Path:
     """Run UE shards and append computed fragments into per-worker bundle HDF5 files."""
 
     sharding = config.output_sharding_config
     bundle_cfg = getattr(sharding, "bundle", None)
     if sharding is None or bundle_cfg is None:
-        return _run_rt_truth_pipeline_single(config)
+        return _run_single_on_device(config)
 
     output_dir = config.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
     manifest_dir = _shard_manifest_dir(config)
-    bundles_dir = output_dir / Path(str(getattr(bundle_cfg, "bundles_dir", "bundles")))
+    bundles_dir = _bundle_dir(config)
     manifest_dir.mkdir(parents=True, exist_ok=True)
     bundles_dir.mkdir(parents=True, exist_ok=True)
     start = time.perf_counter()
@@ -593,15 +659,32 @@ def run_bundled_sharded_rt_truth_pipeline(config: RTTruthRunConfig) -> Path:
         max(int(getattr(sharding, "parallel_workers", 1)), 1),
         shard_count,
     )
-    gpu_ids = [int(gpu_id) for gpu_id in getattr(sharding, "gpu_ids", [])]
+    plan = _device_plan(config)
+    if plan.devices:
+        parallel_workers = min(parallel_workers, len(plan.devices))
+    gpu_ids = list(plan.gpu_ids[:parallel_workers])
     worker_specs = _assign_specs_to_bundle_workers(shard_specs, parallel_workers)
+    # Integer fields can be individually lossless but ambiguous in combination.
+    # Check the actual worker layout before any writer opens an HDF5 in "w" mode.
+    max_planned = int(getattr(bundle_cfg, "max_planned_shards_per_bundle", 10))
+    paths = set()
+    for worker_index, specs in enumerate(worker_specs):
+        for bundle_index, chunk in enumerate(
+            _chunk_specs_for_bundles(specs, max_planned)
+        ):
+            path = _bundle_file_path(
+                config, worker_index=worker_index, bundle_index=bundle_index, specs=chunk
+            )
+            if path in paths:
+                raise ValueError(f"Duplicate bundle output path: {path}")
+            paths.add(path)
     worker_results: list[dict[str, object]] = []
 
-    if parallel_workers <= 1:
+    if parallel_workers <= 1 and plan.local_cpu:
         gpu_id = gpu_ids[0] if gpu_ids else None
         worker_results.append(_run_bundle_worker(config, 0, worker_specs[0], gpu_id))
     else:
-        with ProcessPoolExecutor(max_workers=parallel_workers) as executor:
+        with _new_shard_process_pool(parallel_workers, config, plan) as executor:
             futures = {}
             for worker_index, specs in enumerate(worker_specs):
                 if not specs:
@@ -638,6 +721,13 @@ def run_bundled_sharded_rt_truth_pipeline(config: RTTruthRunConfig) -> Path:
     )
     shard_attempts.sort(key=lambda item: str(item.get("shard_id", "")))
     bundles.sort(key=lambda item: str(item.get("bundle_h5", "")))
+    from sionna_measurement_sim.io.manifest import validate_shard_coverage
+
+    available_bs, _ = count_topology_points(config.label_file)
+    validate_shard_coverage(
+        shard_specs, shard_results, bs_count=min(config.max_bs, available_bs),
+        tx_role=config.link_config.tx_role, bundles=bundles,
+    )
     elapsed_seconds = time.perf_counter() - start
     config_snapshot_path = write_manifest(
         manifest_dir / "config_snapshot.json",
@@ -676,7 +766,9 @@ def run_bundled_sharded_rt_truth_pipeline(config: RTTruthRunConfig) -> Path:
             "visualization_mode": getattr(sharding, "visualization_mode", "first_shard"),
             "fallback": _sharding_fallback_summary(sharding, shard_attempts),
             "postprocess": _sharding_postprocess_summary(sharding),
-            "gpu_scheduler": _gpu_scheduler_manifest_summary(sharding, gpu_ids),
+            "gpu_scheduler": _gpu_scheduler_manifest_summary(
+                sharding, list(getattr(sharding, "gpu_ids", [])), plan.summary()
+            ),
             "bundle": {
                 "enabled": True,
                 "max_planned_shards_per_bundle": int(
@@ -715,6 +807,13 @@ def finalize_sharded_rt_truth_run(
     sharding = config.output_sharding_config
     if sharding is None:
         raise ValueError("finalize_sharded_rt_truth_run requires output sharding config")
+    from sionna_measurement_sim.io.manifest import validate_shard_coverage
+
+    available_bs, _ = count_topology_points(config.label_file)
+    validate_shard_coverage(
+        shard_specs, shard_results, bs_count=min(config.max_bs, available_bs),
+        tx_role=config.link_config.tx_role,
+    )
     output_dir = config.output_dir
     manifest_dir = _shard_manifest_dir(config)
     results_dir = _shard_results_dir(config)
@@ -820,11 +919,8 @@ def _run_rt_truth_pipeline_single_impl(
     logs_dir: Path,
     prepare_only: bool = False,
 ) -> Path | PreparedShardOutput:
-    output_plan = config.output_plan or build_rt_output_plan(
-        config.output_profile,
-        products=config.output_products,
-        array_sources=config.spectrum_config.sources,
-    )
+    output_plan = _rt_output_plan(config)
+    device_report = _rt_device_report(config)
     mapping = resolve_link_roles(config.link_config.phy_link_direction)
     link_config = replace(
         config.link_config,
@@ -918,7 +1014,8 @@ def _run_rt_truth_pipeline_single_impl(
     )
 
     scene_id = config.scene_id or config.scene_file.stem
-    truth_summary = adapter_result.truth or adapter_result.link_summary
+    # Link labels use incoherent ray power irrespective of the sampled CFR products.
+    truth_summary = adapter_result.link_summary
     with tracer.span("derived_nlos"):
         derived = build_derived_labels(
             topology,
@@ -1083,6 +1180,7 @@ def _run_rt_truth_pipeline_single_impl(
             path_count=int(adapter_result.link_summary.geometric_path_count.sum()),
             observation_snr_db=config.observation_snr_db,
             software_versions=dict(adapter_result.runtime_versions),
+            device_report=device_report,
             shard_metadata=shard_metadata,
         )
         if prepare_only:
@@ -1149,6 +1247,7 @@ def _run_rt_truth_pipeline_single_impl(
             path_count=int(adapter_result.link_summary.geometric_path_count.sum()),
             observation_snr_db=config.observation_snr_db,
             software_versions=dict(adapter_result.runtime_versions),
+            device_report=device_report,
             shard_metadata=shard_metadata,
         )
         if prepare_only:
@@ -1287,6 +1386,7 @@ def _run_rt_truth_pipeline_single_impl(
         path_count=_adapter_path_count(adapter_result),
         observation_snr_db=config.observation_snr_db,
         software_versions=dict(adapter_result.runtime_versions),
+        device_report=device_report,
         shard_metadata=shard_metadata,
         diagnostics=result.diagnostics,
         ranging=result.ranging,
@@ -1325,6 +1425,7 @@ def _run_rt_truth_pipeline_single_impl(
         "map_id": config.map_id,
         "config_snapshot": _config_snapshot(config),
         "software_versions": adapter_result.runtime_versions,
+        "device_report": _rt_device_report(config),
         "raw_cfr_shape": adapter_result.raw_cfr_shape,
         "internal_cfr_shape": adapter_result.internal_cfr_shape,
         "path_count": _adapter_path_count(adapter_result),
@@ -1479,6 +1580,7 @@ def _write_prepared_manifest(
         "map_id": config.map_id,
         "config_snapshot": _config_snapshot(config),
         "software_versions": prepared.software_versions,
+        "device_report": prepared.device_report,
         "raw_cfr_shape": prepared.raw_cfr_shape,
         "internal_cfr_shape": prepared.internal_cfr_shape,
         "path_count": prepared.path_count,
@@ -1601,6 +1703,7 @@ def _write_single_manifest(
         "map_id": config.map_id,
         "config_snapshot": _config_snapshot(config),
         "software_versions": adapter_result.runtime_versions,
+        "device_report": _rt_device_report(config),
         "raw_cfr_shape": adapter_result.raw_cfr_shape,
         "internal_cfr_shape": adapter_result.internal_cfr_shape,
         "path_count": path_count,
@@ -1700,7 +1803,7 @@ def _build_shard_specs(config: RTTruthRunConfig) -> list[ShardSpec]:
         msg = "Label file must contain at least one selected BS and UE"
         raise ValueError(msg)
     shard_count = (effective_ue_count + shard_size - 1) // shard_size
-    return [
+    specs = [
         ShardSpec(
             shard_index=shard_index,
             shard_count=shard_count,
@@ -1710,6 +1813,16 @@ def _build_shard_specs(config: RTTruthRunConfig) -> list[ShardSpec]:
         )
         for shard_index in range(shard_count)
     ]
+    # This planner also serves the cross-scene scheduler, which bypasses run-full.
+    _shard_manifest_dir(config)
+    if not getattr(getattr(sharding, "bundle", None), "enabled", False):
+        paths = set()
+        for spec in specs:
+            path = _shard_hdf5_path(config, spec)
+            if path in paths:
+                raise ValueError(f"Duplicate shard output path: {path}")
+            paths.add(path)
+    return specs
 
 
 def _normalize_shard_axis(axis: object) -> str:
@@ -1720,22 +1833,44 @@ def _normalize_shard_axis(axis: object) -> str:
     raise ValueError(msg)
 
 
-def _shard_results_dir_name(config: RTTruthRunConfig) -> Path:
-    sharding = config.output_sharding_config
-    return Path(str(getattr(sharding, "results_dir", "results")))
-
-
-def _shard_manifest_dir_name(config: RTTruthRunConfig) -> Path:
-    sharding = config.output_sharding_config
-    return Path(str(getattr(sharding, "manifest_dir", "manifest")))
+def _check_output_target(root: Path, relative: Path, *, directory: bool = False) -> Path:
+    """Check a validated child path without following symlinks or truncating hard links."""
+    target = root / relative
+    path = root
+    for part in relative.parts:
+        path /= part
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            break
+        if directory or path != target:
+            valid = stat.S_ISDIR(info.st_mode)
+        else:
+            valid = stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+        if not valid:
+            raise ValueError(f"Unsafe or aliased output path: {path}")
+    return target
 
 
 def _shard_results_dir(config: RTTruthRunConfig) -> Path:
-    return config.output_dir / _shard_results_dir_name(config)
+    name = getattr(config.output_sharding_config, "results_dir", "results")
+    relative = relative_output_path(str(name), "output.sharding.results_dir", directory=True)
+    return _check_output_target(config.output_dir, relative, directory=True)
 
 
 def _shard_manifest_dir(config: RTTruthRunConfig) -> Path:
-    return config.output_dir / _shard_manifest_dir_name(config)
+    name = getattr(config.output_sharding_config, "manifest_dir", "manifest")
+    relative = relative_output_path(str(name), "output.sharding.manifest_dir", directory=True)
+    directory = _check_output_target(config.output_dir, relative, directory=True)
+    _check_output_target(directory, Path("shard_attempts.jsonl"))
+    return directory
+
+
+def _bundle_dir(config: RTTruthRunConfig) -> Path:
+    bundle = getattr(config.output_sharding_config, "bundle", None)
+    name = getattr(bundle, "bundles_dir", "bundles")
+    relative = relative_output_path(str(name), "output.sharding.bundle.bundles_dir", directory=True)
+    return _check_output_target(config.output_dir, relative, directory=True)
 
 
 def _shard_spec_id(spec: ShardSpec) -> str:
@@ -1749,25 +1884,24 @@ def _shard_manifest_path(config: RTTruthRunConfig) -> Path:
     return _shard_manifest_dir(config) / f"manifest_{_shard_spec_id(spec)}.json"
 
 
-def _build_shard_run_config(config: RTTruthRunConfig, spec: ShardSpec) -> RTTruthRunConfig:
-    sharding = config.output_sharding_config
-    filename_pattern = (
-        getattr(sharding, "filename_pattern", "result_{shard_index:03d}.h5")
-        if sharding is not None
-        else "result_{shard_index:03d}.h5"
+def _shard_hdf5_path(config: RTTruthRunConfig, spec: ShardSpec) -> Path:
+    pattern = getattr(
+        config.output_sharding_config, "filename_pattern", "result_{shard_index:03d}.h5"
     )
-    hdf5_filename = filename_pattern.format(
-        shard_index=spec.shard_index,
-        shard_count=spec.shard_count,
+    filename = validate_output_pattern(pattern).format(
+        shard_index=spec.shard_index, shard_count=spec.shard_count
     )
+    path = relative_output_path(filename, "output.sharding.filename_pattern")
     if spec.shard_id and spec.shard_id != f"{spec.shard_index:03d}":
-        path = Path(hdf5_filename)
-        index_token = f"{spec.shard_index:03d}"
-        fallback_stem = path.stem.replace(index_token, spec.shard_id, 1)
-        if fallback_stem == path.stem:
-            fallback_stem = f"{path.stem}_{spec.shard_id}"
-        hdf5_filename = f"{fallback_stem}{path.suffix}"
-    hdf5_filename = (_shard_results_dir_name(config) / hdf5_filename).as_posix()
+        # Preserve template subdirectories and the original index formatting.
+        # Replacing a matching digit string could rewrite an unrelated literal.
+        suffix = spec.shard_id.removeprefix(f"{spec.shard_index:03d}_")
+        path = path.with_name(f"{path.stem}_{suffix}{path.suffix}")
+    return _check_output_target(_shard_results_dir(config), path)
+
+
+def _build_shard_run_config(config: RTTruthRunConfig, spec: ShardSpec) -> RTTruthRunConfig:
+    hdf5_filename = _shard_hdf5_path(config, spec).relative_to(config.output_dir).as_posix()
     visualization_config = _shard_visualization_config(config, spec)
     return replace(
         config,
@@ -1831,8 +1965,7 @@ def _generate_sharded_radio_maps_if_requested(
 
 
 def _run_shard_worker(config: RTTruthRunConfig, gpu_id: int | None) -> Path:
-    if gpu_id is not None and str(config.device).startswith("cuda"):
-        os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    config = _worker_config(config, gpu_id)
     try:
         return _run_rt_truth_pipeline_single(config)
     finally:
@@ -1845,8 +1978,7 @@ def _run_shard_worker_prepare(
 ) -> PreparedShardOutput:
     """Compute one shard and return the in-memory result before HDF5 materialization."""
 
-    if gpu_id is not None and str(config.device).startswith("cuda"):
-        os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    config = _worker_config(config, gpu_id)
     start = time.perf_counter()
     output_dir = config.output_dir
     logs_dir = output_dir / "logs"
@@ -1927,6 +2059,18 @@ def _run_shard_worker_attempt(
     return _run_shard_worker(config, gpu_id)
 
 
+def _attempt_plan(config: RTTruthRunConfig, gpu_id: int | None) -> DevicePlan:
+    """Keep the parent's single physical binding across isolated retries."""
+    if config.device == "cpu":
+        return DevicePlan(torch_deterministic=config.torch_deterministic)
+    require_worker_device(config.device, gpu_id)
+    report = current_device_report()
+    return DevicePlan(
+        devices=((gpu_id, str(report["gpu_uuid"])),),
+        torch_deterministic=config.torch_deterministic,
+    )
+
+
 def _run_shard_worker_prepare_attempt(
     config: RTTruthRunConfig,
     gpu_id: int | None,
@@ -1936,10 +2080,8 @@ def _run_shard_worker_prepare_attempt(
     """Compute one shard attempt, optionally in an isolated child process."""
 
     if force_isolated:
-        context = mp.get_context("spawn")
-        with ProcessPoolExecutor(max_workers=1, mp_context=context) as executor:
-            future = executor.submit(_run_shard_worker_prepare, config, gpu_id)
-            return future.result()
+        with DevicePool(_attempt_plan(config, gpu_id)) as pool:
+            return pool.submit_on(gpu_id, _run_shard_worker_prepare, config, gpu_id).result()
     return _run_shard_worker_prepare(config, gpu_id)
 
 
@@ -1949,10 +2091,8 @@ def _run_shard_worker_in_isolated_process(
 ) -> Path:
     """Run a shard attempt in a fresh process so Dr.Jit/CUDA OOM state is released."""
 
-    context = mp.get_context("spawn")
-    with ProcessPoolExecutor(max_workers=1, mp_context=context) as executor:
-        future = executor.submit(_run_shard_worker, config, gpu_id)
-        return future.result()
+    with DevicePool(_attempt_plan(config, gpu_id)) as pool:
+        return pool.submit_on(gpu_id, _run_shard_worker, config, gpu_id).result()
 
 
 def _shard_async_write_enabled(config: RTTruthRunConfig) -> bool:
@@ -1972,18 +2112,28 @@ def _recycle_shard_workers(config: RTTruthRunConfig) -> bool:
     return bool(getattr(sharding, "recycle_workers", False))
 
 
+class _ShardDevicePool(DevicePool):
+    def submit(self, fn, config, *args):
+        # All shard and bundle entry points take the physical index last.
+        gpu_id = args[-1] if self.plan.devices else None
+        return self.submit_on(gpu_id, fn, config, *args)
+
+
 def _new_shard_process_pool(
     max_workers: int,
     config: RTTruthRunConfig,
-) -> ProcessPoolExecutor:
-    kwargs: dict[str, object] = {"max_workers": max_workers}
-    if _recycle_shard_workers(config):
-        kwargs["max_tasks_per_child"] = 1
-    try:
-        return ProcessPoolExecutor(**kwargs)
-    except TypeError:
-        kwargs.pop("max_tasks_per_child", None)
-        return ProcessPoolExecutor(**kwargs)
+    plan: DevicePlan,
+) -> _ShardDevicePool:
+    bundle = getattr(config.output_sharding_config, "bundle", None)
+    return _ShardDevicePool(
+        plan,
+        recycle=_recycle_shard_workers(config),
+        cpu_workers=max_workers,
+        coordinator=(
+            _fallback_isolation_mode(config) == "always"
+            and not getattr(bundle, "enabled", False)
+        ),
+    )
 
 
 def _start_async_prepared_shard_write(
@@ -2167,7 +2317,7 @@ def _run_shard_specs_with_dynamic_gpu_scheduler(
     shard_specs: list[ShardSpec],
     *,
     parallel_workers: int,
-    configured_gpu_ids: list[int],
+    plan: DevicePlan,
 ) -> dict[str, object]:
     """Run shard specs only when a candidate GPU has enough free memory."""
 
@@ -2175,14 +2325,8 @@ def _run_shard_specs_with_dynamic_gpu_scheduler(
     scheduler = getattr(sharding, "gpu_scheduler", None)
     threshold = float(getattr(scheduler, "free_memory_threshold", 0.6))
     scan_interval_s = float(getattr(scheduler, "scan_interval_s", 1.0))
-    candidate_gpu_ids = (
-        list(configured_gpu_ids) if configured_gpu_ids else _discover_cuda_gpu_ids()
-    )
-    if not candidate_gpu_ids:
-        raise RuntimeError(
-            "output.sharding.gpu_scheduler.enabled=true but no candidate GPUs "
-            "were configured or discovered"
-        )
+    candidate_gpu_ids = list(plan.gpu_ids)
+    admission = GPUAdmission(candidate_gpu_ids, scheduler)
 
     max_active_workers = min(
         max(int(parallel_workers), 1),
@@ -2201,7 +2345,7 @@ def _run_shard_specs_with_dynamic_gpu_scheduler(
     max_pending_writes = _max_pending_shard_writes(config)
 
     with (
-        _new_shard_process_pool(max_active_workers, config) as executor,
+        _new_shard_process_pool(max_active_workers, config, plan) as executor,
         ThreadPoolExecutor(max_workers=max_pending_writes) as writer_executor,
     ):
         while pending or active or pending_writes or active_writes:
@@ -2231,18 +2375,9 @@ def _run_shard_specs_with_dynamic_gpu_scheduler(
                 scan_count += 1
                 free_ratios = _query_gpu_free_memory_ratios(candidate_gpu_ids)
                 busy_gpu_ids = {gpu_id for _, gpu_id in active.values()}
-                available_gpu_ids = [
-                    gpu_id
-                    for gpu_id in candidate_gpu_ids
-                    if gpu_id not in busy_gpu_ids
-                    and free_ratios.get(gpu_id, 0.0) >= threshold
-                ]
-                if not available_gpu_ids:
+                gpu_id = admission.select(free_ratios, busy_gpu_ids)
+                if gpu_id is None:
                     break
-                gpu_id = min(
-                    available_gpu_ids,
-                    key=lambda item: (-free_ratios.get(item, 0.0), item),
-                )
                 spec = pending.popleft()
                 future = executor.submit(
                     _run_shard_spec_with_fallback,
@@ -2257,7 +2392,7 @@ def _run_shard_specs_with_dynamic_gpu_scheduler(
             if active:
                 done, _ = wait(
                     list(active),
-                    timeout=scan_interval_s,
+                    timeout=admission.poll_interval(),
                     return_when=FIRST_COMPLETED,
                 )
                 if done:
@@ -2274,7 +2409,7 @@ def _run_shard_specs_with_dynamic_gpu_scheduler(
 
             if pending and not scheduled_this_scan:
                 wait_count += 1
-                time.sleep(scan_interval_s)
+                time.sleep(admission.poll_interval())
                 continue
 
             if pending_writes:
@@ -2304,7 +2439,7 @@ def _run_shard_specs_with_dynamic_gpu_scheduler(
         "attempts": shard_attempts,
         "scheduler": {
             "enabled": True,
-            "candidate_gpu_ids": candidate_gpu_ids,
+            **plan.summary(),
             "free_memory_threshold": threshold,
             "scan_interval_s": scan_interval_s,
             "max_active_workers": max_active_workers,
@@ -2334,63 +2469,14 @@ def _collect_completed_dynamic_shards(
         _merge_shard_outcome(outcome, shard_results, shard_attempts, pending_writes)
 
 
-def _discover_cuda_gpu_ids() -> list[int]:
-    try:
-        result = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=index",
-                "--format=csv,noheader,nounits",
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
-        raise RuntimeError("Unable to discover GPUs with nvidia-smi") from exc
-    gpu_ids: list[int] = []
-    for line in result.stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        gpu_ids.append(int(line.split(",")[0].strip()))
-    return gpu_ids
-
-
-def _query_gpu_free_memory_ratios(gpu_ids: list[int]) -> dict[int, float]:
-    try:
-        result = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=index,memory.free,memory.total",
-                "--format=csv,noheader,nounits",
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
-        raise RuntimeError("Unable to query GPU memory with nvidia-smi") from exc
-    allowed = set(gpu_ids)
-    ratios: dict[int, float] = {}
-    for line in result.stdout.splitlines():
-        fields = [field.strip() for field in line.split(",")]
-        if len(fields) < 3:
-            continue
-        gpu_id = int(fields[0])
-        if gpu_id not in allowed:
-            continue
-        free_mib = float(fields[1])
-        total_mib = float(fields[2])
-        ratios[gpu_id] = free_mib / total_mib if total_mib > 0 else 0.0
-    return ratios
-
 
 def _run_shard_spec_with_fallback(
     config: RTTruthRunConfig,
     spec: ShardSpec,
     gpu_id: int | None,
 ) -> dict[str, object]:
+    if str(config.device).startswith("cuda"):
+        config = _worker_config(config, gpu_id)
     return _run_shard_spec_attempt(config, spec, gpu_id, reason="")
 
 
@@ -2538,7 +2624,6 @@ def _bundle_file_path(
 ) -> Path:
     sharding = config.output_sharding_config
     bundle_cfg = getattr(sharding, "bundle", None)
-    bundles_dir = config.output_dir / Path(str(getattr(bundle_cfg, "bundles_dir", "bundles")))
     pattern = str(
         getattr(
             bundle_cfg,
@@ -2547,22 +2632,15 @@ def _bundle_file_path(
         )
     )
     shard_indices = [int(spec.shard_index) for spec in specs]
-    try:
-        filename = pattern.format(
-            worker_index=int(worker_index),
-            bundle_index=int(bundle_index),
-            shard_start=min(shard_indices) if shard_indices else 0,
-            shard_end=max(shard_indices) if shard_indices else 0,
-            shard_count=len(specs),
-        )
-    except KeyError as exc:
-        msg = f"Unknown output.sharding.bundle.filename_pattern token: {exc}"
-        raise ValueError(msg) from exc
-    path = Path(filename)
-    if path.is_absolute():
-        msg = "output.sharding.bundle.filename_pattern must produce a relative path"
-        raise ValueError(msg)
-    return bundles_dir / path
+    filename = validate_output_pattern(pattern, bundle=True).format(
+        worker_index=int(worker_index),
+        bundle_index=int(bundle_index),
+        shard_start=min(shard_indices) if shard_indices else 0,
+        shard_end=max(shard_indices) if shard_indices else 0,
+        shard_count=len(specs),
+    )
+    relative = relative_output_path(filename, "output.sharding.bundle.filename_pattern")
+    return _check_output_target(_bundle_dir(config), relative)
 
 
 def _run_bundle_worker(
@@ -2573,8 +2651,7 @@ def _run_bundle_worker(
 ) -> dict[str, object]:
     """Run one bundle worker and append each computed shard to bundle HDF5 files."""
 
-    if gpu_id is not None and str(config.device).startswith("cuda"):
-        os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    config = _worker_config(config, gpu_id)
     worker_id = f"bundle_worker_{worker_index:03d}"
     tracer = PerfTracer(config.output_dir, config.debug_config, worker_id=worker_id)
     tracer.start()
@@ -2692,6 +2769,8 @@ def _run_bundle_spec_attempt(
         "reason": reason or spec.fallback_reason,
         "status": "started",
         "bundle_h5": bundle_path.as_posix(),
+        "gpu_id": gpu_id,
+        "device_report": _rt_device_report(config),
     }
     try:
         prepared = _run_rt_truth_pipeline_single_impl(
@@ -2919,17 +2998,27 @@ def _clear_retry_exception_references(exc: BaseException) -> None:
 
 
 def _classify_retryable_shard_error(exc: BaseException) -> str | None:
-    message = "".join(traceback.format_exception(exc)).lower()
-    if "jit_var_counter" in message or "exceeds the limit of 2^32" in message:
-        return "drjit_array_limit"
-    if (
-        "cuda out of memory" in message
-        or "out of memory" in message
-        or "jit_malloc(): out of memory" in message
-        or "oom" in message
-    ):
-        return "cuda_oom"
-    return None
+    # Inspect exception messages only. Traceback source lines and scene paths
+    # (e.g. bedroom.xml) must never turn a data error into a retry or a split.
+    seen = set()
+    current = exc
+    oom = False
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        message = str(current).lower()
+        if "jit_var_counter" in message or "exceeds the limit of 2^32" in message:
+            return "drjit_array_limit"
+        if (
+            "out of memory" in message
+            or "cuda_error_out_of_memory" in message
+            or re.search(r"\boom\b", message)
+            or type(current).__name__ == "OutOfMemoryError"
+        ):
+            oom = True
+        current = current.__cause__ or (
+            None if current.__suppress_context__ else current.__context__
+        )
+    return "cuda_oom" if oom else None
 
 
 def _can_fallback_shard(
@@ -3125,6 +3214,7 @@ def _gpu_scheduler_manifest_summary(
             getattr(scheduler, "free_memory_threshold", 0.6)
         ),
         "scan_interval_s": float(getattr(scheduler, "scan_interval_s", 1.0)),
+        "wait_timeout_s": float(getattr(scheduler, "wait_timeout_s", 300.0)),
         "cross_scene_pipeline": bool(
             getattr(scheduler, "cross_scene_pipeline", False)
         ),
@@ -3425,6 +3515,8 @@ def _build_resolved_antenna(
         mapping,
     )
     return AntennaSpec(
+        tx_array_type="single" if tx_rows * tx_cols == 1 else "planar",
+        rx_array_type="single" if rx_rows * rx_cols == 1 else "planar",
         tx_num_rows=int(tx_rows),
         tx_num_cols=int(tx_cols),
         rx_num_rows=int(rx_rows),
@@ -3611,6 +3703,8 @@ def _config_snapshot(config: RTTruthRunConfig) -> dict[str, object]:
             else config.output_products or ()
         ),
         "device": config.device,
+        "require_gpu": config.require_gpu,
+        "torch_deterministic": config.torch_deterministic,
         "max_depth": config.max_depth,
         "los": config.los,
         "specular_reflection": config.specular_reflection,

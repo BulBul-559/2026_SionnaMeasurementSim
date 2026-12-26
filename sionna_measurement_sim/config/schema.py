@@ -6,7 +6,9 @@ Validation fails early (before RT/PHY starts) for any schema violation.
 
 from __future__ import annotations
 
-from pathlib import Path
+import re
+from pathlib import Path, PureWindowsPath
+from string import Formatter
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -90,6 +92,44 @@ class ShardPostprocessConfig(BaseModel):
     max_pending_writes: int = Field(default=16, ge=1)
 
 
+def relative_output_path(value: str, field: str, *, directory: bool = False) -> Path:
+    """Only child paths are configurable. The run root itself may be absolute."""
+    path = Path(value)
+    if (
+        not value.strip() or "\x00" in value or "\\" in value
+        or path.is_absolute() or PureWindowsPath(value).drive or ".." in path.parts
+        or (not directory and (not path.parts or value.endswith(("/", "/."))))
+    ):
+        raise ValueError(f"{field} must be a relative path inside the run directory")
+    if not directory and path.suffix.lower() in {".json", ".jsonl", ".log", ".yaml", ".yml"}:
+        raise ValueError(f"{field} conflicts with run metadata")
+    return path
+
+
+def validate_output_pattern(pattern: str, *, bundle: bool = False) -> str:
+    """Require actual fields and lossless integer formatting, including for direct RT calls."""
+    field = "output.sharding." + ("bundle." if bundle else "") + "filename_pattern"
+    required = {"worker_index", "bundle_index"} if bundle else {"shard_index"}
+    allowed = required | {"shard_count"}
+    if bundle:
+        allowed.update({"shard_start", "shard_end"})
+    found = set()
+    try:
+        for _, name, spec, conversion in Formatter().parse(pattern):
+            if name is None:
+                continue
+            if name not in allowed or conversion or not re.fullmatch(r"[0-9]{0,3}d?", spec):
+                raise ValueError(f"unsupported integer field {name!r} or format {spec!r}")
+            found.add(name)
+        if missing := required - found:
+            raise ValueError(f"missing {sorted(missing)}")
+        sample = pattern.format(**dict.fromkeys(allowed, 0))
+    except ValueError as exc:
+        raise ValueError(f"Invalid {field}: {exc}") from exc
+    relative_output_path(sample, field)
+    return pattern
+
+
 class OutputBundleConfig(BaseModel):
     enabled: bool = False
     max_planned_shards_per_bundle: int = Field(default=10, ge=1)
@@ -101,23 +141,17 @@ class OutputBundleConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_bundle_values(self) -> OutputBundleConfig:
-        if not self.bundles_dir or Path(self.bundles_dir).is_absolute():
-            raise ValueError("output.sharding.bundle.bundles_dir must be a relative path")
-        if "{worker_index" not in self.filename_pattern:
-            raise ValueError(
-                "output.sharding.bundle.filename_pattern must include {worker_index...}"
-            )
-        if "{bundle_index" not in self.filename_pattern:
-            raise ValueError(
-                "output.sharding.bundle.filename_pattern must include {bundle_index...}"
-            )
+        relative_output_path(self.bundles_dir, "output.sharding.bundle.bundles_dir", directory=True)
+        validate_output_pattern(self.filename_pattern, bundle=True)
         return self
 
 
 class OutputGpuSchedulerConfig(BaseModel):
     enabled: bool = False
     free_memory_threshold: float = Field(default=0.6, gt=0.0, le=1.0)
-    scan_interval_s: float = Field(default=1.0, gt=0.0)
+    scan_interval_s: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
+    wait_timeout_s: float = Field(default=300.0, gt=0.0, allow_inf_nan=False)
+    min_gpus: int = Field(default=1, ge=1)
     cross_scene_pipeline: bool = False
 
 
@@ -143,12 +177,9 @@ class OutputShardingConfig(BaseModel):
     def check_sharding_values(self) -> OutputShardingConfig:
         if self.axis != "ue":
             raise ValueError("output.sharding.axis must be 'ue'")
-        if "{shard_index" not in self.filename_pattern:
-            raise ValueError("output.sharding.filename_pattern must include {shard_index...}")
-        if not self.results_dir or Path(self.results_dir).is_absolute():
-            raise ValueError("output.sharding.results_dir must be a relative path")
-        if not self.manifest_dir or Path(self.manifest_dir).is_absolute():
-            raise ValueError("output.sharding.manifest_dir must be a relative path")
+        validate_output_pattern(self.filename_pattern)
+        relative_output_path(self.results_dir, "output.sharding.results_dir", directory=True)
+        relative_output_path(self.manifest_dir, "output.sharding.manifest_dir", directory=True)
         if self.visualization_mode not in ("none", "first_shard", "all_shards"):
             raise ValueError(
                 "output.sharding.visualization_mode must be none/first_shard/all_shards"
@@ -171,6 +202,7 @@ class OutputConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_output_values(self) -> OutputConfig:
+        relative_output_path(self.hdf5_filename, "output.hdf5_filename")
         if self.compression not in ("gzip", "lzf", "none", "mixed"):
             raise ValueError("output.compression must be gzip/lzf/none/mixed")
         if self.profile not in (

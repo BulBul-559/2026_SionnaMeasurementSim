@@ -596,6 +596,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             imp = cfg.impairments
             impairment = ImpairmentConfig(
                 random_seed=imp.impairment_seed,
+                awgn_enabled=imp.awgn.enabled,
                 cfo_hz=(
                     args.cfo_hz
                     if args.cfo_hz is not None
@@ -687,6 +688,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 num_subcarriers=_nsub,
                 seed=_seed,
                 device=cfg.runtime.device,
+                require_gpu=cfg.runtime.require_gpu,
+                torch_deterministic=cfg.runtime.torch_deterministic,
                 max_depth=cfg.rt.max_depth,
                 los=cfg.rt.los,
                 specular_reflection=cfg.rt.specular_reflection,
@@ -698,6 +701,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 normalize_cfr=cfg.rt.normalize_cfr,
                 normalize_delays=cfg.rt.normalize_delays,
                 observation_snr_db=obs_snr,
+                ebno_db=cfg.phy.ebno_db,
                 impairment_config=impairment,
                 phy_standard=_phy_standard,
                 subcarrier_spacing_khz=cfg.phy.subcarrier_spacing_khz,
