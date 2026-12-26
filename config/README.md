@@ -1,5 +1,7 @@
 # 配置说明
 
+[独立真值与观测试点](../docs/refactor/stages.md) · [逐轮进度](../docs/refactor/progress.md)
+
 SionnaMeasurementSim 使用 YAML 配置文件控制仿真参数。配置加载时自动进行 pydantic schema 校验，不合规会在 RT/PHY 启动前报错退出。
 
 ## 使用方式

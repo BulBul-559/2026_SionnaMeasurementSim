@@ -1,10 +1,12 @@
 # SionnaMeasurementSim
 
-**SionnaSim 3.0.0** · Python ≥ 3.11 · Sionna 2.x · 主仿真 HDF5 schema `2.3.0`
+[独立真值与观测试点](docs/refactor/stages.md) · [逐轮进度](docs/refactor/progress.md)
+
+**SionnaSim 3.0.0** · Python ≥ 3.11 · Sionna 2.x · 旧生产入口 HDF5 `2.3.0` · 独立真值与观测 HDF5 `3.0.0`
 
 [项目导航](docs/README.md) · [配置说明](config/README.md) · [实验配方](config/tasks/README.md) · [开发交接](docs/agent_handoff.md)
 
-基于 [Sionna 2.x](https://nvlabs.github.io/sionna/) 的信道测量仿真系统。生成射线追踪真值（H_true），施加 PHY 损伤和信道估计，输出仿真观测（H_obs），所有数据按 HDF5 契约落盘。
+基于 [Sionna 2.x](https://nvlabs.github.io/sionna/) 的信道测量仿真系统。[独立入口](docs/refactor/stages.md)默认只发布传播真值。需要测量时再用[观测批处理](docs/refactor/observation-batch.md)加载协议、损伤与接收机，分别写出观测。可选的[整批评价](docs/refactor/evaluation-batch.md)和[训练读者](docs/refactor/training-view.md)只读引用已发布的文件。旧 `run-full` 仍保留原有的混合工作流。
 
 **当前能力：**
 - Sionna RT 射线追踪（LoS / 反射 / 折射 / 绕射 / 漫反射）
@@ -447,6 +449,8 @@ uv run python -m sionna_measurement_sim.app.cli \
 ```
 
 shard 模式不会把多个进程写进同一个 HDF5；每个进程写自己的 `results/result_xxx.h5`，`manifest/manifest.json` 汇总所有 shard 的全局索引、可视化摘要和 debug 性能日志路径。若某个 shard 触发 CUDA OOM 或 Dr.Jit 单数组 2^32 上限，默认会按 UE 继续二分重试，直到 `min_shard_size` 或成功为止。
+
+上述行为属于旧 `run-full`。**新生产任务固定求解分组**。V3 [按 UE 分片](docs/refactor/truth-shards.md)会在首次求解前登记实际名单和顺序，中断后保持原组。改变分组可能改变传播路径和信道，需另建版本。[控制试验与旧配置说明](docs/refactor/ue-groups.md)给出实测和适用边界。
 
 ## 开发
 

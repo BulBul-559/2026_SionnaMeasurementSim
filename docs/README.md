@@ -11,6 +11,7 @@
 | 理解观测 | [PHY](sys/05_phy_observation.md) · [扩展 PHY](sys/phy_module_development.md) |
 | 消费仿真产物 | [HDF5 与场景数据集](sys/07_config_and_h5_format.md) · [读写和测试](sys/06_io_and_testing.md) |
 | 查实验依据 | [性能与生产记录](performance/README.md) · [339 场景验收](performance/dichasus_like_cfr_v1_full_339_run_20261028.md) |
+| 评估质量重构 | [方案索引](refactor/README.md) · [主线风险](refactor/00-review.md) · [存储对照](refactor/13-storage-evidence.md)（提案，尚未实施） |
 | 查开发任务 | [待办](todo/README.md) · [完成历史](todo/history.md) · [开发规范](development_workflow_reference.md) |
 | 查历史决策 | [审查记录](check/README.md) · [早期阶段验收与旧设计](legacy/README.md) |
 
