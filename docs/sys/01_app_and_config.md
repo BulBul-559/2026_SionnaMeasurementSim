@@ -78,6 +78,7 @@ schema `2.3.0` 起，历史 `rt_lite` 和 `custom` profile 已破坏式移除。
 | `benchmark rt` | `benchmark_summary.json`、`benchmark_rows.csv`、`logs/perf_summary*.json` | 复用 RT solve 能力，测 `rt_solve_s`、path_count、truth CFR shape/bytes 和硬件峰值 |
 | `benchmark write` | 合成 HDF5 + JSON/CSV summary | 测 writer wall time、schema validate time、文件大小、raw/storage bytes 和 compression ratio |
 | `benchmark sharding` | 两个真实轻量 sharded pipeline 输出目录 + JSON/CSV summary | 对比默认 `results/result_xxx.h5` 与实验 append bundle 的 RT、HDF5 write、schema validate、文件数和 manifest artifact |
+| `benchmark readback` | 读取吞吐量与批次统计 | 对照单 HDF5 与 manifest 分片的组批读取 |
 | `benchmark spectrum` | JSON/CSV summary | 直接调用 Bartlett 空间谱核心，测 per-source time、输出 shape/bytes、chunk count 和 finite sanity |
 
 示例：
@@ -148,7 +149,7 @@ uv run python -m sionna_measurement_sim.app.cli \
 
 文件：`sionna_measurement_sim/app/batch_runner.py`
 
-`run_batch_experiment(base_config, batch_config)` 按 seed 循环运行多个实验。每批生成独立的 HDF5 文件，输出 `batch_manifest.json` 记录每批状态。批间自动清理 GPU 显存。
+`run_batch_experiment(base_config, batch_config)` 按 seed 循环运行多个实验。`--batch-count` 指定批数，每批的仿真与观测种子分别递增 1000。一次调用仅接受一个 `--snr-db`，扫描多个 SNR 时请分别调用并使用独立输出目录。每批生成独立的 HDF5 文件，输出 `batch_manifest.json` 记录每批状态。批间自动清理 GPU 显存。
 
 ## 配置 Schema (`config/schema.py`)
 

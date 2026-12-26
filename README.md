@@ -1,5 +1,9 @@
 # SionnaMeasurementSim
 
+**SionnaSim 3.0.0** · Python ≥ 3.11 · Sionna 2.x · 主仿真 HDF5 schema `2.3.0`
+
+[项目导航](docs/README.md) · [配置说明](config/README.md) · [实验配方](config/tasks/README.md) · [开发交接](docs/agent_handoff.md)
+
 基于 [Sionna 2.x](https://nvlabs.github.io/sionna/) 的信道测量仿真系统。生成射线追踪真值（H_true），施加 PHY 损伤和信道估计，输出仿真观测（H_obs），所有数据按 HDF5 契约落盘。
 
 **当前能力：**
@@ -27,14 +31,17 @@
 - `benchmark rt/write/sharding/readback/spectrum` 性能工程入口，用于隔离 RT solve、HDF5 writer/schema validate、真实 shard/bundle 写盘、manifest 读取吞吐和 Bartlett 空间谱成本
 - `output.profile` 只保留三种真实输出契约：`full`、`rt_labels_only`、`iq_link_library`；`full` 可通过 `output.products` 选择关键产物并裁剪 RT/PHY/下游链路
 - HDF5 schema `2.3.0` 强校验（full contract、RT labels-only contract、clean IQ link-library contract、product-aware full contract、NR SRS v2 resource/port/power datasets、multi-UE SRS `/multiuser` 输出、协议无关 `/iq` 输出、统一 waveform/power 字段、array 旧别名移除、ranging 与 truth range 语义拆开）
-- 批量实验（多 seed/SNR 自动分批）
+- 批量实验（一次指定一个 SNR，批间变更随机种子）
 - 测试套件覆盖单元 / schema / adapter / 集成 / 统计；最近全量结果以本地 `uv run pytest -q` 为准
 
 ## 快速开始
 
+先检查仓库内的小场景。生产模板使用外部场景和标签，路径配置见[输入约定](#输入数据约定)。
+仿真前为 `--output-dir` 选择新的目录。`data/` 与 `outputs/` 可以是共享存储的软链接。
+
 ```bash
-# 安装环境
 uv sync
+uv run pytest -q tests/adapter/test_rt_cir_adapter.py tests/unit/test_4115sim_configs.py
 
 # 验证环境
 uv run python -m sionna_measurement_sim.app.cli preflight
@@ -51,7 +58,7 @@ uv run python -m sionna_measurement_sim.app.cli \
     run-full \
     --output-dir outputs/nr_pusch_4x4
 
-# 运行室内 FR1 100 MHz NR SRS subset uplink sounding
+# 下列 SRS 示例依赖外部 Bistro 场景，先核对模板输入路径和可用设备
 uv run python -m sionna_measurement_sim.app.cli \
     --config config/defaults/nr_srs_indoor_positioning_fr1_100mhz.yaml \
     run-full \
@@ -140,7 +147,7 @@ uv run python -m sionna_measurement_sim.app.cli postprocess-rt-label-scenes \
 
 项目默认锁定 PyTorch `2.10.0+cu128`，通过官方 PyTorch CUDA 12.8 wheel 源安装；在 NVIDIA driver 支持 CUDA 12.8 的机器上，`uv sync` 后即可使用 GPU。需要启用 NR PUSCH GPU 执行时，将 YAML 中 `runtime.device` 改为 `"cuda"` 或 `"cuda:0"`。
 
-> `--config` 参数会加载 YAML 配置文件；CLI 的 `--snr-db`、`--max-bs`、`--max-ue` 等参数可覆盖 YAML 中的对应值。
+> 对 `run-full`，在子命令前指定 `--config`，再用 `--snr-db`、`--max-bs`、`--max-ue` 等覆盖对应值。`run-batch` 单独从 CLI 取参。
 
 ## 输入数据约定
 
@@ -160,7 +167,7 @@ uv run python -m sionna_measurement_sim.app.cli postprocess-rt-label-scenes \
 | `run-motion` | RT 真值 + 多快照运动/多普勒 |
 | `run-observation` | RT 真值 + PHY 观测（AWGN + LS 估计 + 损伤） |
 | `run-full` | 全功能端到端：RT + 路径 + 损伤 + 观测 + 运动 + 校准 + 诊断 |
-| `run-batch` | 批量实验（多 seed/SNR 分批） |
+| `run-batch` | 按 `--batch-count` 变更种子；每次调用只接受一个 `--snr-db` |
 | `build-scene-index` | 从 Front3D split/目录生成确定性的 JSONL 场景队列 |
 | `run-scene-index` | 按 JSONL index 顺序生成逐场景配置；可选跨场景 shard pipeline |
 | `postprocess-cfr-scenes` | 离线把已完成 CFR truth-only shard run 转成 scene-level 训练数据集 |
@@ -304,7 +311,8 @@ uv run python scripts/compare_phy_csi_outputs.py \
 | `config/defaults/nr_pusch_indoor_positioning_fr1_100mhz.yaml` | Bistro 室内 FR1 100 MHz PUSCH-DMRS 定位模板 |
 | `config/defaults/nr_srs_indoor_positioning_fr1_100mhz.yaml` | Bistro 室内 FR1 100 MHz NR SRS subset 定位模板 |
 | `config/tasks/nr_srs_64prb_cfr_truth_only.yaml` | Front3D 64 PRB NR SRS CFR truth-only 任务模板；保留 `/channel/truth/cfr` 和必要元数据 |
-| `config/tasks/nr_srs_64prb_dichasus_like_cfr_v1.yaml` | DICHASUS-like阵列对照冻结模板；4×8 BS/单天线UE、原768点网格；逐BS朝向、339场景输入和小规模RT已验收，见[审查记录](docs/proposals/dichasus_like_cfr_v1.md) |
+| `config/tasks/nr_srs_64prb_dichasus_like_cfr_v1.yaml` | DICHASUS-like阵列对照冻结模板；4×8 BS/单天线UE、原768点网格；逐 BS 朝向，[339 个场景全量验收](docs/performance/dichasus_like_cfr_v1_full_339_run_20261028.md) |
+| [4115sim](config/tasks/4115sim/README.md) | 7 组共 56 份 SISO 配置，输出同一绝对时延基准下的 CIR 和 CFR |
 | `config/perf/nr_pusch_3x3000_sharded.yaml` | 3 BS × 3000 UE shard 性能回归模板 |
 | `config/perf/nr_pusch_6x8884_sharded.yaml` | 6 BS × 8884 UE 4 GPU shard 验收模板 |
 | `config/perf/hdf5_bundle_append_smoke.yaml` | 实验性 bundle append 写盘 smoke；多个计算 shard 打包进较大的 HDF5 bundle |
@@ -444,7 +452,8 @@ shard 模式不会把多个进程写进同一个 HDF5；每个进程写自己的
 
 ```bash
 uv sync                  # 安装依赖（含 PyTorch CUDA 12.8 wheel）
-uv run ruff check .      # 代码检查
+uv run ruff check sionna_measurement_sim tests scripts  # 主项目
+uv run ruff check .      # 包含两个独立对照子项目，分别查看其存量问题
 uv run pytest            # 运行全部测试
 
 # 按类别运行
@@ -464,10 +473,11 @@ SionnaMeasurementSim/
     adapters/sionna_rt/  Sionna RT API 适配
     rt/               RT 真值 pipeline
     phy/              PHY module registry + common link + 损伤 + NR PUSCH/SRS + backend
-    benchmark/        RT/write/sharding/spectrum 性能 benchmark harness
+    benchmark/        RT/write/sharding/readback/spectrum 性能 benchmark harness
     io/               HDF5 读写、schema validator、manifest、label 解析
-    postprocess/      离线 scene-level CFR dataset 构建
-    analysis/         诊断分析
+    postprocess/      场景级 CFR 与 RT 标签数据集
+    preprocessing/    设备朝向与场景预处理
+    ranging/          波形级 ToA 与单程测距
     visualization/    拓扑/路径/CFR/NMSE/空间谱图
   config/defaults/    默认 YAML 配置
   data/               本地数据路径（gitignore，可为本地 symlink）

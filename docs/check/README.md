@@ -8,6 +8,10 @@ This scorecard is about structural health and future evolvability. It does not r
 functional tests, HDF5 schema validation, simulation smoke tests, or research-result
 analysis.
 
+## Targeted checks
+
+- [2026-12-26 CIR/CFR delay reference and 4115sim audit](2026-12-26_cir_reference.md). This technical check covers one correctness issue and its data impact.
+
 ## Files
 
 - `project_health_scorecard_template_v1.md`: reusable v1 scorecard template.

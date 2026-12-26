@@ -1,14 +1,12 @@
-# Legacy Docs
+# 早期验收与旧设计
 
-`docs/legacy/` 用于临时存放已经过时、但暂时不确定是否要删除的文档。开发过程中如果发现
-文档内容明显不再代表当前系统事实，可以把它移动到这里，并在提交说明中写明原因。
+这里保留能解释历史结果的证据。当前命令、字段和参数使用[系统文档](../sys/README.md)与[配置模板](../../config/README.md)。
 
-约定：
+| 材料 | 用途 |
+|---|---|
+| [阶段 0–8 验收](phase_reports/) | 初期里程碑、测试命令及当时的产物名称。仓库根目录 `artifacts/` 留给本地生成物。 |
+| [AoA 与空间谱](aoa_spatial_spectrum_alignment_analysis.md) | 首径角度和多径谱峰差异的分析。收发方向映射和旧字段已经变更。 |
+| [早期 RT-lite 方案](rt_lite_label_only_output_mode.md) | 保留设计动机和试验数据。现在使用 `rt_labels_only` 或 `full` 加 `output.products`。 |
 
-- `docs/sys/` 和 `docs/agent_handoff.md` 永远代表当前系统事实。
-- `docs/todo/` 代表当前 active TODO 和完成历史。
-- `docs/performance/` 是历史实验记录；只有明显误导当前事实、且不再适合作为实验记录保留的文档，
-  才移动到本目录。
-- `docs/legacy/performance/` 存放从 `docs/performance/` 迁出的历史计划、过期中间文档或
-  已被结果报告取代的非实验记录。
-- 本目录内容由人工定期复核，决定保留、删除或重新整理。
+第二轮 BS 扫描的执行计划已由[实测报告](../performance/nr_srs_direct_uplink_scale_sweep_round2_bs_results.md)取代。
+早期定位模型库选型草案与旧计划仍可从 Git 历史中查阅。生产结果和验收数字保留在[实验索引](../performance/README.md)对应的日期记录中。

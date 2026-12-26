@@ -3,9 +3,9 @@
 本页记录室内 FR1 100 MHz PUSCH/NR SRS 模板的当前生产口径、已验证 baseline、
 历史 probe 和主要成本结论。更短的交接摘要见 `docs/agent_handoff.md`。
 
-## 当前数据口径
+## 历史 baseline 数据口径
 
-真实场景数据位于 ignored `data/` 路径下，当前按密度分为：
+以下是当时实验使用的场景布局。当前部署请检查实际数据挂载和模板中的输入路径。
 
 ```text
 data/dense/
@@ -144,7 +144,7 @@ AWGN 方差，`perfect_csi=false` 时 receiver 使用 estimated CSI 路径；旧
 `outputs/dense_0001_label0p4_shard10_pusch` 是修正前的噪声口径结果，不应作为
 PUSCH 链路质量依据。
 
-## 为什么默认 `shard_size=20`
+## 历史 100 MHz baseline 选择 `shard_size=20` 的依据
 
 direct uplink 语义完成后，`UE` 是 RT source，`BS` 是 RT receiver。实际风险不只取决于
 `BS × UE` link 数，还和 source 数、路径复杂度、CFR 子载波数、阵列维度共同相关。
@@ -197,12 +197,11 @@ proxy 可用于链路功能验证、proxy 对照和后续定位实验。若要�
 
 ## 当前建议
 
-- 默认使用 `label0p2.json` 做 baseline。
-- 默认使用 `shard_size=20`。
+- 当前 64 PRB full 模板使用 `label_panel_0p2.json` 与 `shard_size=5`。CFR-only 模板使用 `label_panel_0p5.json` 与 `shard_size=20`，见[任务模板](../../config/tasks/README.md)。
 - 生产默认关闭空间谱和可视化；二者适合小样本诊断，不适合默认全量生成。
 - 下游训练优先按 `manifest/manifest.json` 读取多个 `results/result_xxx.h5`，不要假设单文件，也不要假设文件名严格连续。
 - 后续性能优化优先考虑：
   - 减少每 shard 的 schema validation 重复读全文件成本。
   - 对 HDF5 压缩策略做 `gzip/lzf/none` 对比。
-  - 支持只保存训练需要的字段，例如 path 相关数据和 `cfr_est`。
+  - 按 `output.products` 裁剪输出，分别测量所需产品的开销。
   - 继续探索二维 BS/UE shard，但不要让多个进程写同一个 HDF5。

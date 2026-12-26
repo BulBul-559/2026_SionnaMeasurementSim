@@ -8,9 +8,7 @@ __pycache__/
 
 /outputs
 outputs/
-artifacts/*
-!artifacts/phase_reports/
-!artifacts/phase_reports/*.md
+/artifacts/
 
 /data
 data/

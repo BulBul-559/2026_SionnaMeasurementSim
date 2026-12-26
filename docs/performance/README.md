@@ -34,35 +34,17 @@
 | active 性能优化事项 | `docs/todo/performance.md` |
 | active 结构优化事项 | `docs/todo/structure.md` |
 
-## Legacy Audit 2026-05-22
+## 历史基准
 
-本次审查结论：大多数 performance 文档仍作为历史实验记录保留在本目录；只迁移已被结果文档
-取代、且本身不是实验结果的执行计划。
-
-| 文档 | 状态 | 说明 |
-|---|---|---|
-| `nr_pusch_5x5000_profile.md` | 保留，历史记录 | 已有 status update；英文版单 GPU profiling 记录。 |
-| `nr_pusch_5x5000_profile_zh.md` | 保留，历史记录 | 已有 status update；中文版 profiling 记录。 |
-| `nr_pusch_optimization_iteration_1.md` | 保留，历史记录 | 已有 status update；记录 PUSCH batch/shard 优化迭代。 |
-| `nr_pusch_sharded_productionization.md` | 保留，生产化历史验收 | 当前仍是 PUSCH shard/batch 性能的重要历史验收。 |
-| `nr_srs_7x500_sharded_confirmation.md` | 保留，历史确认测试 | 已补状态说明；`shard_size=25` 是历史结果，不是当前推荐。 |
-| `nr_srs_direct_uplink_scale_sweep_round1.md` | 保留，历史 sweep | 已补状态说明；用于解释 early direct-uplink scale 边界。 |
-| `nr_srs_direct_uplink_scale_sweep_round2_bs_results.md` | 保留，历史 sweep | 已补状态说明；对应 BS sweep 结果。 |
-| `nr_srs_direct_uplink_scale_sweep_round3_ue_block_results.md` | 保留，历史 sweep | 已补状态说明；对应 UE block 边界。 |
-| `nr_srs_rt_variant_sweep_6x5.md` | 保留，历史 RT variant sweep | 已补状态说明；其中 `srs_cfr_est` 是历史 alias。 |
-| `performance_optimization_design_guide.md` | 保留，历史设计指南 | 已补状态说明并修正过期引用；active TODO 仍在 `docs/todo/`。 |
-| `nr_srs_direct_uplink_scale_sweep_round2_bs_plan.md` | 迁移到 legacy | 这是已被 round2 results 取代的执行计划，不是实验结果。 |
-
-迁移位置：
-
-```text
-docs/legacy/performance/nr_srs_direct_uplink_scale_sweep_round2_bs_plan.md
-```
+- PUSCH 性能剖析 [中文](nr_pusch_5x5000_profile_zh.md) · [English](nr_pusch_5x5000_profile.md) · [优化迭代](nr_pusch_optimization_iteration_1.md) · [分片验收](nr_pusch_sharded_productionization.md)
+- SRS [早期 7×500 分片](nr_srs_7x500_sharded_confirmation.md) · [RT 参数对比](nr_srs_rt_variant_sweep_6x5.md)
+- 上行规模测试 [第一轮](nr_srs_direct_uplink_scale_sweep_round1.md) · [BS 数量](nr_srs_direct_uplink_scale_sweep_round2_bs_results.md) · [UE 分块](nr_srs_direct_uplink_scale_sweep_round3_ue_block_results.md)
+- [性能优化设计回顾](performance_optimization_design_guide.md)
 
 ## 阅读规则
 
 - 不要从 performance 文档反推出当前默认配置；先读当前参考入口。
 - `shard_size=25`、`array.spectrum.sources: ["srs_cfr_est"]`、
   `/array/spatial_spectrum_label`、`/array/spatial_spectrum_srs` 等口径只表示历史实验事实。
-- schema `1.5.0` 后，SRS/array 当前口径见 `docs/sys/07_config_and_h5_format.md`。
-- 如果历史文档只有“计划”而没有实验结果，并且已被结果文档取代，应迁到 `docs/legacy/`。
+- SRS 和阵列字段以[当前 HDF5 契约](../sys/07_config_and_h5_format.md)为准。
+- 计划被验收结果取代后，在索引中直接指向结果报告。

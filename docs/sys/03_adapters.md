@@ -15,9 +15,9 @@
 class SionnaRTConfig:
     scene_file: Path
     seed: int = 1
-    max_depth: int = 1
+    max_depth: int = 0
     los: bool = True
-    specular_reflection: bool = True
+    specular_reflection: bool = False
     diffuse_reflection: bool = False
     refraction: bool = False
     diffraction: bool = False
@@ -29,6 +29,9 @@ class SionnaRTConfig:
     tx_velocity: tuple = (0, 0, 0)
     rx_velocity: tuple = (0, 0, 0)
     merge_shapes: bool = False
+    compute_cfr: bool = True
+    compute_cir: bool = True
+    compute_path_samples: bool = True
 ```
 
 ### 主函数
@@ -44,66 +47,43 @@ def run_sionna_rt_truth(
 
 **内部流程：**
 1. `sionna.rt.load_scene(config.scene_file)` 加载场景
-2. 为每个 TX 注册发射机（`scene.add_transmitter`），每个 RX 注册接收机
+2. 通过 `scene.add` 注册各个 Transmitter 与 Receiver，并设置速度和朝向
 3. 设置天线阵列（`sionna.rt.PlanarArray`）和载波频率
 4. 调用 `sionna.rt.PathSolver` 计算路径
-5. 通过 `PathAdapter` 将 Sionna `Paths` 转为 domain `PathTable` 和 `PathSamples`
+5. 由 `paths_to_table` 转换原始路径、汇总链路属性，按需创建 `PathSamples`
 6. 按需调用 `paths.cir()` 和 `paths.cfr()`，两者共用 `rt.normalize_delays`。默认 `false` 保留绝对传播时延，设为 `true` 时以首条到达路径为时间零点。
 7. 返回 `SionnaRTTruthAdapterResult`
 
-逐设备朝向来自resolved `Topology.tx_orientation_rad` / `rx_orientation_rad`。
+裸 `SionnaRTConfig` 的默认值仅适用于直接调用适配器。`run-full` 以解析后的运行配置为准。
+对静态链路，`paths.cir()` 返回的基带复系数已包含载频相位。使用 `frequencies_hz - center_frequency_hz`
+重构 CFR。若 `rt.normalize_cfr=true`，还需对齐幅度归一化。显式阵列使用同一设备对全部有效路径的
+最小时延作为相对零点，包括所有阵元对。有效性以 `cir_valid` 为准，不能把填充值计入最小值。
+[时延复核](../check/2026-12-26_cir_reference.md)记录了旧版本的风险和回归方法。
+
+逐设备朝向来自 resolved `Topology.tx_orientation_rad` / `rx_orientation_rad`。
 显式非None值优先，缺失行继续使用 `AntennaSpec` 中原有公共朝向或TX look-at模式；
 RX公共模式仍为fixed。设置后从Sionna设备读回实际角度，由既有
 `/devices/tx_orientation_rad`、`/devices/rx_orientation_rad` 写盘，不增加HDF5字段或版本。
 
-**输出数据结构：**
+**输出数据结构**
 
-```python
-@dataclass(frozen=True)
-class SionnaRTTruthAdapterResult:
-    truth: RTTruthResult          # CFR 真值
-    path_samples: PathSamples     # 采样路径
-    path_table: PathTable | None  # 全量路径表
-    cir_truth: CIRTruth           # CIR 真值
-    raw_cfr_shape: tuple          # Sionna 原生 shape（用于调试）
-    internal_cfr_shape: tuple     # 转换后 project shape
-    tx_orientation_rad: np.ndarray  # TX 朝向
-    rx_orientation_rad: np.ndarray  # RX 朝向
-    runtime_versions: dict        # sionna/sionna_rt/torch/mitsuba/drjit 版本
-```
+`SionnaRTTruthAdapterResult` 包含 `link_summary`、`path_table`、实际设备朝向、
+原始/内部 CFR 维度以及运行时版本。`truth`、`cir_truth` 与 `path_samples` 分别由计算开关控制，
+未计算时为 `None`。实际接口见 [rt_solver.py](../../sionna_measurement_sim/adapters/sionna_rt/rt_solver.py)。
 
 ## `path_adapter.py` — 路径数据转换
 
 ### `paths_to_table()`
 
-将 Sionna `Paths` 对象转为 TX-first domain `PathTable`：
-
-```python
-def paths_to_table(
-    paths: sionna.rt.Paths,
-    topology: Topology,
-    antenna: AntennaSpec,
-) -> PathTable
-```
-
-**关键转换：**
-- Sionna Paths 是 rx-first：`[rx, rx_ant, tx, tx_ant, path]`
-- Adapter 输出 TX-first：`[tx, rx, rx_ant, tx_ant, path]`
-- 路径类型分类：`path_type` 字段根据 `interaction_type` 和 `path_depth` 标记为 `"LoS"` 或 `"NLoS"`
-- `vertices_m`：路径交互点坐标，包含 TX/RX 端点 + 所有中间反射/折射点
-- `interaction_type` / `object_id` / `primitive_id`：每个交互 depth 的类型和命中对象
+`paths_to_table(paths)` 返回路径表、几何路径数、LoS 存在标记和 NLoS 存在标记。
+后三项使用 `[tx, rx]` 维度，聚合设备对的所有阵元。路径表保留交互顶点、类型、对象与图元编号。
+`path_type` 的取值包括 `los`、`reflection`、`diffuse`、`refraction`、`diffraction`、`mixed` 和 `unknown`。
 
 ### `path_table_to_samples()`
 
-从全量 `PathTable` 抽取轻量 `PathSamples`（用于 HDF5 `/paths/samples`）：
-
-```python
-def path_table_to_samples(
-    table: PathTable,
-    max_samples: int = 100,
-    max_paths_per_sample: int = 10,
-) -> PathSamples
-```
+`path_table_to_samples(table, topology, *, max_paths_per_link=None)` 遍历阵元对，
+为有效路径添加 TX 和 RX 端点，再生成 `/paths/samples` 所需的轻量样本。
+参见 [path_adapter.py](../../sionna_measurement_sim/adapters/sionna_rt/path_adapter.py)。
 
 ## Shape 转换约定
 

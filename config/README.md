@@ -67,6 +67,11 @@ uv run python -m sionna_measurement_sim.app.cli postprocess-rt-label-scenes \
 
 ## 配置模板
 
+YAML 校验只检查配置结构和约束。场景、标签与输出目录在运行环境中单独提供。
+`defaults/` 下的 Bistro、IQ，`tasks/` 下的 formal 以及大部分 `perf/` 模板引用外部输入。
+可直接使用测试场景的模板、检查输入的命令和 64 PRB 任务对比见[任务索引](tasks/README.md)。
+
+
 | 模板 | 用途 |
 |------|------|
 | `config/defaults/measurement_mvp.yaml` | 通用 custom OFDM + impairment + motion |
@@ -78,7 +83,9 @@ uv run python -m sionna_measurement_sim.app.cli postprocess-rt-label-scenes \
 | `config/defaults/nr_srs_indoor_positioning_fr1_100mhz.yaml` | 室内 FR1 100 MHz NR SRS subset uplink sounding 模板 |
 | `config/tasks/nr_srs_64prb_formal.yaml` | 正式 NR SRS 64 PRB direct-array 仿真任务模板；默认 panel 0p2、`shard_size=5`、23 dBm + absolute thermal noise、基础硬件损伤开启；100 MHz FR1 背景下只仿真 64 PRB occupied bandwidth（768 subcarrier） |
 | `config/tasks/nr_srs_64prb_cfr_truth_only.yaml` | 正式 64 PRB CFR truth-only 任务模板；沿用 formal carrier/RT 口径，保留 SRS 配置作参考但关闭 PHY/motion/impairments/calibration，只写 `/channel/truth/cfr` 与必要元数据，默认 panel 0p5、`shard_size=20`，启用动态 GPU 调度 |
-| `config/tasks/nr_srs_64prb_dichasus_like_cfr_v1.yaml` | DICHASUS-like阵列对照冻结模板：3.438GHz、4×8 BS/单天线UE，保留768点/30kHz/23.04MHz，只写理想CFR；逐BS中心朝向、339场景输入和真实小规模RT已验收 |
+| `config/tasks/nr_srs_64prb_dichasus_like_cfr_v1.yaml` | DICHASUS-like阵列对照冻结模板：3.438GHz、4×8 BS/单天线UE，保留768点/30kHz/23.04MHz，只写理想CFR；[339 个场景已全量验收](../docs/performance/dichasus_like_cfr_v1_full_339_run_20261028.md) |
+| `config/tasks/nr_srs_64prb_cfr_truth_rtt_gt_pilot.yaml` | 首径真值及测距分析，输出 derived、link_labels 和 cfr_truth |
+| [4115sim](tasks/4115sim/README.md) | 7 组共 56 份双端半波偶极子配置，保留绝对传播时延 |
 | `config/perf/nr_pusch_3x3000_sharded.yaml` | 3×3000 NR PUSCH shard 性能回归 |
 | `config/perf/nr_pusch_6x8884_sharded.yaml` | 6×8884 NR PUSCH 4 GPU shard 验收 |
 | `config/perf/hdf5_bundle_append_smoke.yaml` | 实验性 bundle append 写盘 smoke；测试多个计算 shard 写入较大 bundle HDF5 |
@@ -370,12 +377,12 @@ HDF5”，不会物理合并。开启 `bundle.enabled=true` 时，pipeline 改�
 | `bs_array.vertical_spacing_lambda` | float (>0) | 0.5 | BS 垂直间距（波长） |
 | `bs_array.horizontal_spacing_lambda` | float (>0) | 0.5 | BS 水平间距（波长） |
 | `bs_array.polarization` | str | "V" | BS 极化 (V/H) |
-| `bs_array.pattern` | str | "iso" | BS 天线方向图 |
+| `bs_array.pattern` | str | "iso" | BS 天线方向图，可选 `iso`、`tr38901`、`hw_dipole` |
 | `bs_array.orientation_mode` | str | "fixed" | BS 朝向模式 |
 | `ue_array.num_rows` | int (>=1) | 1 | UE 阵列行数 |
 | `ue_array.num_cols` | int (>=1) | 1 | UE 阵列列数 |
 | `ue_array.polarization` | str | "V" | UE 极化 |
-| `ue_array.pattern` | str | "iso" | UE 天线方向图 |
+| `ue_array.pattern` | str | "iso" | UE 天线方向图，同 BS |
 
 > 4x4 MIMO：设置 `bs_array.num_rows=2, bs_array.num_cols=2, ue_array.num_rows=2, ue_array.num_cols=2`，在 uplink 下得到 4 UE TX 天线 × 4 BS RX 天线。
 
@@ -498,7 +505,7 @@ uv run python -m sionna_measurement_sim.app.cli visualize \
 | `diffraction` | bool | false | 绕射 |
 | `synthetic_array` | bool | false | 合成阵列 |
 | `normalize_cfr` | bool | false | 归一化 CFR |
-| `normalize_delays` | bool | false | 归一化延迟 |
+| `normalize_delays` | bool | false | CIR 与 CFR 共用。默认保留绝对传播时延，true 以首径为零点 |
 
 ### `link` — 链路配置
 

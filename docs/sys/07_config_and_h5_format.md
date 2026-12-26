@@ -201,7 +201,7 @@ bundle，因此实际 fragment 数可能大于计划数。
 | `num_cols` | int | 1 | ≥1 | 列数 |
 | `vertical_spacing_lambda` | float | 0.5 | >0 | 垂直间距（波长） |
 | `horizontal_spacing_lambda` | float | 0.5 | >0 | 水平间距（波长） |
-| `pattern` | str | `"iso"` | — | 天线方向图 |
+| `pattern` | str | `"iso"` | — | 天线方向图，可选 `iso`、`tr38901` 或 `hw_dipole` |
 | `polarization` | str | `"V"` | — | 极化 (V/H) |
 | `orientation_mode` | str | `"fixed"` | — | 朝向模式 |
 | `orientation_rad` | [float×3] | [0,0,0] | — | 朝向角 rad |
@@ -314,7 +314,7 @@ pipeline 可视化只做少量采样示意图。独立 `visualize` CLI 的 `full
 | `diffraction` | bool | false | — | 绕射 |
 | `synthetic_array` | bool | false | — | 合成阵列 |
 | `normalize_cfr` | bool | false | — | 归一化 CFR |
-| `normalize_delays` | bool | false | — | 归一化延迟 |
+| `normalize_delays` | bool | false | — | CIR/CFR 共用时延基准，false 保留绝对时延，true 以首径为零点 |
 | `merge_shapes` | bool | false | — | 合并几何体 |
 
 #### `link` — 链路配置
@@ -537,7 +537,8 @@ AGC/ADC 与 AWGN。默认 `relative_snr` 下噪声方差按 clean `rx_grid` 每�
 | `config/defaults/nr_pusch_indoor_positioning_fr1_100mhz.yaml` | 室内 FR1 100 MHz PUSCH-DMRS 定位模板 | `standard: "nr_pusch"`, 273 PRB, shard size 5；已验证 6x5 probe |
 | `config/defaults/nr_srs_indoor_positioning_fr1_100mhz.yaml` | 室内 FR1 100 MHz NR SRS subset 通用定位模板 | `standard: "nr_srs"`, direct uplink, `synthetic_array=false`；空间谱/可视化默认关闭，按需显式开启 |
 | `config/tasks/nr_srs_64prb_formal.yaml` | 正式 64 PRB NR SRS 生产任务模板 | 768 subcarrier, `shard_size=5`, `compression="mixed"`, `gzip_level=1`, 23 dBm + absolute thermal noise |
-| `config/tasks/nr_srs_64prb_dichasus_like_cfr_v1.yaml` | DICHASUS-like理想CFR阵列对照；参数、逐设备朝向和小规模RT已验收 | 3.438GHz、4×8 RX/1 TX、原768点/30kHz；339场景派生label/index已准备，PHY关闭 |
+| `config/tasks/nr_srs_64prb_dichasus_like_cfr_v1.yaml` | DICHASUS-like理想CFR阵列对照；参数与逐设备朝向已验收 | 3.438GHz、4×8 RX/1 TX、原768点/30kHz；[339 场景全量验收](../performance/dichasus_like_cfr_v1_full_339_run_20261028.md)，PHY 关闭 |
+| [4115sim](../../config/tasks/4115sim/README.md) | 半波偶极子 SISO | 导出绝对时延 CIR 与 CFR，关闭 PHY |
 | `config/perf/hdf5_bundle_append_smoke.yaml` | 实验性 bundle append 写盘 smoke | `products=["cfr_truth"]`, `shard_size=1`, `bundle.enabled=true` |
 | `config/perf/nr_srs_7x500_sharded.yaml` | 室内 FR1 100 MHz NR SRS shard 历史确认测试 | `7 BS x 500 UE`, `shard_size=25` 的历史实验配置，验证 `result_xxx.h5` 和 aggregate manifest；不作为当前正式任务默认值 |
 

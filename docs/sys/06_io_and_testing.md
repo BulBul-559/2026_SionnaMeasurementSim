@@ -369,8 +369,9 @@ tests/
 [DICHASUS-like v1](../proposals/dichasus_like_cfr_v1.md)。无新增HDF5字段或schema版本。
 
 ```bash
-uv run ruff check .      # lint
-uv run pytest            # 全量测试，以当前输出为准；最近结果 223 passed, 19 skipped
+uv run ruff check sionna_measurement_sim scripts tests  # 主项目
+uv run ruff check .      # 全仓库，含独立子项目
+uv run pytest            # 全量测试，以当前输出为准
 ```
 
 涉及 adapter 变更还需：

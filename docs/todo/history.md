@@ -10,6 +10,7 @@
 | 2026-05-21 | 完成 NR SRS standards-shaped v2 subset：comb/BWP、hopping、sequence hopping、cyclic-shift multiplexing、port map、power scaling 和 resource receiver。 |
 | 2026-06-03 | 实现统一 uplink power/RSSI 模型，`phy.tx_power_dbm` 生效到 SRS/PUSCH 发射 grid，并支持 relative-SNR 与 absolute-thermal 噪声口径。 |
 | 2026-10-26 | 完成FEAT-ANT-001：逐BS/UE朝向覆盖公共默认值，准备339测试场景中心yaw label/index，并通过真实上行、重排子shard和下行RT/HDF5验收。 |
+| 2026-12-26 | BS 和 UE 天线均支持 `hw_dipole`。4115sim 的成对 CIR/CFR 配置已纳入版本管理。 |
 
 ## Structure
 
@@ -38,3 +39,4 @@
 |---|---|
 | 2026-05-21 | 修正 visualization 空间谱和 AoA 绘图的 uplink/downlink role-aware 索引。 |
 | 2026-05-21 | 修正 Bartlett steering 与 Sionna PlanarArray 元素顺序/方向不一致的问题，并统一到 scene/global angle frame。 |
+| 2026-12-26 | 修复 CIR 未传入 `rt.normalize_delays` 导致的时延基准不一致，见[回归与影响范围](../check/2026-12-26_cir_reference.md)。 |

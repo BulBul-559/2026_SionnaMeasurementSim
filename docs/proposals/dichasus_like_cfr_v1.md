@@ -4,11 +4,9 @@
 
 模板：[`config/tasks/nr_srs_64prb_dichasus_like_cfr_v1.yaml`](../../config/tasks/nr_srs_64prb_dichasus_like_cfr_v1.yaml)。
 
-状态：**参数已冻结，逐设备朝向、339场景输入准备和真实小规模RT已验收**。
-逐点朝向已从label接通RT，旧label沿用公共默认值；相关功能FEAT-ANT-001已归档到
-[已完成记录](../todo/history.md#feature)。339场景全量仿真尚未启动；已按用户要求完成
-[大中小三个完整场景试跑](../performance/dichasus_like_cfr_v1_three_scene_pilot_20261026.md)，供模型测试。
-HDF5继续写既有设备朝向字段，schema版本不变。
+**2026-10-29 已完成 339 个场景全量生产和验收。** 该测试集包含 934,128 条原始链路。
+部署参数、有效链路及 VisionRadioLoc 读取结果见[正式报告](../performance/dichasus_like_cfr_v1_full_339_run_20261028.md)。
+下文保留冻结配置及前期小规模验证过程。[三场景试跑](../performance/dichasus_like_cfr_v1_three_scene_pilot_20261026.md)和正式生产采用相同物理参数。
 
 ## 实验目的和已接受的差异
 
@@ -455,4 +453,4 @@ uv run python -m sionna_measurement_sim.app.cli \
 - 339场景dry-run为 **339 planned、0 failed**，没有提交正式批量RT任务。
 - 339派生label逐一核对原文件hash、点位/ID/groups、BS yaw/竖直姿态和固定UE方向，全部通过。
 - 已生成上述三个真实RT HDF5并通过schema/shape/finite/实际朝向验收，数值摘要见smoke/summary.json。
-- 正式339场景重跑尚未启动；没有把小规模结果记作完整测试集生产完成。
+- 本节仅记录前期验证。正式生产的验收范围见文首链接。

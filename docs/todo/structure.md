@@ -8,7 +8,7 @@
 | 顺位 | ID | TODO | 简述 |
 |---:|---|---|---|
 | 1 | STR-001 | shard-aware reader / dataset loader | 为多 `result_xxx.h5` 输出提供统一训练/分析入口，支持 manifest 和全局 UE/BS 索引。 |
-| 2 | STR-002 | 通用 benchmark 入口 | 建立 RT-only、PHY-only、write-only 等稳定 CLI/API，避免端到端耗时掩盖模块瓶颈。 |
+| 2 | STR-002 | 通用 benchmark 入口 | 补齐 PHY 独立基准并统一比较口径。 |
 | 3 | STR-003 | custom OFDM legacy 处理 | 决定 custom OFDM 是迁移到通用链路、导出真实 waveform grid，还是作为 legacy 移除。 |
 
 ## Details
@@ -32,11 +32,11 @@ dataset loader 的底层入口，但还不是完整 loader API。
 
 ### STR-002: 通用 benchmark 入口
 
-目的：把性能诊断从临时脚本提升为稳定入口，分别测 RT、PHY、array、write 等模块成本。
+现状：已有 [RT、write、sharding、readback、spectrum](../performance/benchmark_harness.md) 五个入口。仍需独立测量 PHY，避免重复 RT 和写盘成本干扰。
 
 涉及模块：CLI、debug profiling、performance docs、可能的 `scripts/` benchmark helpers。
 
-验收标准：提供 `rt-only`、`phy-only`、`write-only` 或等价入口；输出统一 JSON/CSV summary；
+验收标准：在相同信道输入上独立测量 PHY，与已有各项基准对照；输出统一 JSON/CSV summary；
 能复用现有配置和 fixture，不要求真实大数据才能跑通。
 
 重点提醒：benchmark 是工程接口，不应绑定 NR PUSCH/SRS 内部对象；未来 WiFi-like 或 6G-like
