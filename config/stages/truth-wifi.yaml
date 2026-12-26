@@ -1,0 +1,13 @@
+# Portable fixture at 2.412 GHz. Coverage -122..122, sample 242 training tones.
+input:
+  scene_file: tests/fixtures/scenes/test/scene.xml
+  label_file: tests/fixtures/scenes/test/test5.json
+  max_bs: 1
+  max_ue: 2
+direction: uplink
+grid:
+  carrier_hz: 2412000000
+  count: 245
+  spacing_hz: 78125
+products: [cfr, cir]
+seed: 1

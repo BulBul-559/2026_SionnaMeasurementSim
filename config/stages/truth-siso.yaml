@@ -1,0 +1,12 @@
+input:
+  scene_file: tests/fixtures/scenes/test/scene.xml
+  label_file: tests/fixtures/scenes/test/test5.json
+  max_bs: 1
+  max_ue: 2
+direction: uplink
+grid:
+  carrier_hz: 3500000000
+  count: 48
+  spacing_hz: 30000
+products: [cir]
+seed: 1

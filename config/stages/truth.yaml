@@ -1,0 +1,20 @@
+# Only propagation. Frequencies are centered integer FFT bins.
+input:
+  scene_file: tests/fixtures/scenes/test/scene.xml
+  label_file: tests/fixtures/scenes/test/test5.json
+  max_bs: 1
+  max_ue: 2
+direction: uplink
+grid:
+  carrier_hz: 3500000000
+  count: 48
+  spacing_hz: 30000
+bs:
+  num_cols: 2
+rt:
+  max_depth: 1
+products: [cfr, cir]
+snapshots: 2
+sampling_hz: 1000
+ue_velocity_mps: [1, 0, 0]
+seed: 1
