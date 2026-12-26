@@ -16,7 +16,7 @@ import numpy as np
 
 RADIO_MAP_RENDER_MODES = ("interpolated", "samples", "both")
 DEFAULT_RSSI_DATASET = "/observation/rssi_dbm"
-MISSING_SIGNAL_RENDER_POLICY = "render_invalid_links_as_global_min_rss"
+MISSING_SIGNAL_RENDER_POLICY = "exclude_invalid_from_idw_and_mark_separately"
 
 
 @dataclass(frozen=True)
@@ -35,6 +35,7 @@ class RadioMapRenderConfig:
     dpi: int = 180
     colormap: str = "viridis"
     show_samples_on_interpolated: bool = False
+    max_extrapolation_m: float | None = None
 
     def __post_init__(self) -> None:
         if self.render_mode not in RADIO_MAP_RENDER_MODES:
@@ -46,6 +47,10 @@ class RadioMapRenderConfig:
             raise ValueError("snapshot_index must be non-negative")
         if self.grid_resolution_m is not None and self.grid_resolution_m <= 0.0:
             raise ValueError("grid_resolution_m must be positive when set")
+        if self.max_extrapolation_m is not None and (
+            not np.isfinite(self.max_extrapolation_m) or self.max_extrapolation_m < 0
+        ):
+            raise ValueError("max_extrapolation_m must be finite and non-negative")
         if self.interpolation_neighbors < 1:
             raise ValueError("interpolation_neighbors must be >= 1")
         if self.interpolation_power <= 0.0:
@@ -130,6 +135,8 @@ def generate_radio_map_heatmaps(
         "bs_indices": [int(value) for value in table.bs_indices],
         "rss_dbm": _summary_stats(table.rss_dbm[table.valid_mask]),
         "missing_signal_policy": MISSING_SIGNAL_RENDER_POLICY,
+        "missing_link_count": int(np.count_nonzero(~table.valid_mask)),
+        "max_extrapolation_m": cfg.max_extrapolation_m,
         "generated_files": [path.as_posix() for path in generated],
         "csv": csv_path.as_posix(),
     }
@@ -188,7 +195,10 @@ def load_radio_map_table(files: list[Path], config: RadioMapRenderConfig) -> Rad
             ue_indices = _role_global_indices(h5, "ue", tx_role=tx_role, rx_role=rx_role)
             ue_positions = _role_positions(h5, "ue", tx_role=tx_role, rx_role=rx_role)
             rss = _read_rss_by_ue_bs(h5, config.value_dataset, config.snapshot_index)
-            valid = _read_valid_by_ue_bs(h5, rss.shape, tx_role=tx_role, rx_role=rx_role)
+            valid = _read_valid_by_ue_bs(
+                h5, rss.shape, tx_role=tx_role, rx_role=rx_role,
+                snapshot_index=config.snapshot_index,
+            )
             if tx_role == "bs" and rx_role == "ue":
                 rss = np.transpose(rss, (1, 0))
                 valid = np.transpose(valid, (1, 0))
@@ -245,17 +255,14 @@ def _plot_radio_maps(
     config: RadioMapRenderConfig,
 ) -> list[Path]:
     finite_values = table.rss_dbm[table.valid_mask]
-    if finite_values.size == 0:
-        msg = "No finite RSS values found for radio-map rendering."
-        raise ValueError(msg)
-    vmin = float(np.nanmin(finite_values))
-    vmax = float(np.nanmax(finite_values))
-    if np.isclose(vmin, vmax):
+    vmin = float(finite_values.min()) if finite_values.size else None
+    vmax = float(finite_values.max()) if finite_values.size else None
+    if vmin is not None and np.isclose(vmin, vmax):
         vmax = vmin + 1.0
     modes = ("interpolated", "samples") if config.render_mode == "both" else (config.render_mode,)
     paths: list[Path] = []
     for bs_col, bs_index in enumerate(table.bs_indices):
-        x, y, values = _plot_samples_for_bs(table, bs_col=bs_col, missing_value_dbm=vmin)
+        x, y, values = _plot_samples_for_bs(table, bs_col=bs_col)
         if x.size == 0:
             continue
         bs_position = table.bs_positions_m[bs_col]
@@ -285,8 +292,9 @@ def _plot_samples_for_bs(
     table: RadioMapTable,
     *,
     bs_col: int,
-    missing_value_dbm: float,
+    missing_value_dbm: float = np.nan,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Preserve the validity mask even if a legacy caller requests a display fill."""
     position_mask = np.all(np.isfinite(table.positions_m[:, :2]), axis=1)
     if not np.any(position_mask):
         empty = np.asarray([], dtype=np.float64)
@@ -297,7 +305,11 @@ def _plot_samples_for_bs(
     valid_values = table.valid_mask[position_mask, bs_col] & np.isfinite(raw_values)
     values = np.full(raw_values.shape, float(missing_value_dbm), dtype=np.float64)
     values[valid_values] = raw_values[valid_values]
-    return x, y, values
+    return x, y, np.ma.array(values, mask=~valid_values, fill_value=missing_value_dbm)
+
+
+def _valid_rss(values: np.ndarray) -> np.ndarray:
+    return ~np.ma.getmaskarray(values) & np.isfinite(np.asarray(values))
 
 
 def _plot_one_radio_map(
@@ -312,14 +324,15 @@ def _plot_one_radio_map(
     mode: str,
     bs_index: int,
     bs_position_m: np.ndarray,
-    vmin: float,
-    vmax: float,
+    vmin: float | None,
+    vmax: float | None,
     config: RadioMapRenderConfig,
 ) -> None:
     fig, axis = plt.subplots(figsize=(8.0, 8.5))
     axis.imshow(floorplan, extent=floorplan_extent_m, origin=config.image_origin)
-    mappable: Any
-    if mode == "interpolated":
+    valid = _valid_rss(values_dbm)
+    mappable: Any = None
+    if mode == "interpolated" and valid.any():
         grid, grid_extent = _interpolate_idw_grid(
             x_m,
             y_m,
@@ -327,22 +340,23 @@ def _plot_one_radio_map(
             resolution_m=config.grid_resolution_m,
             neighbors=config.interpolation_neighbors,
             power=config.interpolation_power,
+            max_extrapolation_m=config.max_extrapolation_m,
         )
         mappable = axis.imshow(
-            grid,
+            np.ma.masked_invalid(grid),
             extent=grid_extent,
             origin="lower",
-            cmap=config.colormap,
-            interpolation="bilinear",
+            cmap=plt.get_cmap(config.colormap).with_extremes(bad="none"),
+            interpolation="nearest",
             alpha=config.heatmap_alpha,
             vmin=vmin,
             vmax=vmax,
         )
         if config.show_samples_on_interpolated:
             axis.scatter(
-                x_m,
-                y_m,
-                c=values_dbm,
+                x_m[valid],
+                y_m[valid],
+                c=np.asarray(values_dbm)[valid],
                 cmap=config.colormap,
                 vmin=vmin,
                 vmax=vmax,
@@ -350,11 +364,11 @@ def _plot_one_radio_map(
                 linewidths=0.0,
                 alpha=0.85,
             )
-    elif mode == "samples":
+    elif mode == "samples" and valid.any():
         mappable = axis.scatter(
-            x_m,
-            y_m,
-            c=values_dbm,
+            x_m[valid],
+            y_m[valid],
+            c=np.asarray(values_dbm)[valid],
             cmap=config.colormap,
             vmin=vmin,
             vmax=vmax,
@@ -362,8 +376,20 @@ def _plot_one_radio_map(
             linewidths=0.0,
             alpha=0.9,
         )
-    else:
+    elif mode not in ("samples", "interpolated"):
         raise ValueError(f"Unsupported radio-map plot mode: {mode!r}")
+    if not valid.all():
+        axis.scatter(
+            x_m[~valid],
+            y_m[~valid],
+            marker="x",
+            color="#df4b27",
+            linewidths=1.1,
+            s=max(config.point_size, 14),
+            label="No valid RSS",
+            zorder=4,
+        )
+        axis.legend(loc="upper right", framealpha=0.95)
     if np.all(np.isfinite(bs_position_m[:2])):
         bs_x = float(bs_position_m[0])
         bs_y = float(bs_position_m[1])
@@ -393,8 +419,9 @@ def _plot_one_radio_map(
             },
             zorder=6,
         )
-    cbar = fig.colorbar(mappable, ax=axis, shrink=0.82)
-    cbar.set_label("RSS [dBm]")
+    if mappable is not None:
+        cbar = fig.colorbar(mappable, ax=axis, shrink=0.82)
+        cbar.set_label("RSS [dBm]")
     axis.set_title(title)
     axis.set_xlabel("x [m]")
     axis.set_ylabel("y [m]")
@@ -413,8 +440,11 @@ def _interpolate_idw_grid(
     resolution_m: float | None,
     neighbors: int,
     power: float,
+    max_extrapolation_m: float | None = None,
 ) -> tuple[np.ndarray, tuple[float, float, float, float]]:
-    finite = np.isfinite(x_m) & np.isfinite(y_m) & np.isfinite(values)
+    # The sampling footprint includes missing locations, but they can never
+    # become IDW neighbours. Keep the mask attached until selecting donors.
+    finite = np.isfinite(x_m) & np.isfinite(y_m)
     if np.count_nonzero(finite) < 1:
         msg = "Need at least one finite sample to render a radio map."
         raise ValueError(msg)
@@ -437,9 +467,16 @@ def _interpolate_idw_grid(
         targets,
         neighbors=min(int(neighbors), points.shape[0]),
         power=float(power),
+        max_extrapolation_m=max_extrapolation_m,
     )
     grid = grid_values.reshape(grid_y.shape).astype(np.float32, copy=False)
-    return grid, (float(x_axis[0]), float(x_axis[-1]), float(y_axis[0]), float(y_axis[-1]))
+    # Matplotlib expects pixel edges. This keeps centres aligned with the
+    # queries and avoids zero-width extents on a single row or column.
+    half = spacing / 2
+    return grid, (
+        float(x_axis[0] - half), float(x_axis[-1] + half),
+        float(y_axis[0] - half), float(y_axis[-1] + half),
+    )
 
 
 def _idw_interpolate(
@@ -449,9 +486,18 @@ def _idw_interpolate(
     *,
     neighbors: int,
     power: float,
+    max_extrapolation_m: float | None = None,
 ) -> np.ndarray:
-    out = np.empty((targets.shape[0],), dtype=np.float64)
-    chunk_size = 8192
+    """Only valid in-range measurements contribute. Unsupported cells stay NaN."""
+    valid = np.all(np.isfinite(points), axis=1) & _valid_rss(values)
+    points = points[valid]
+    values = np.asarray(values, dtype=np.float64)[valid]
+    out = np.full(targets.shape[0], np.nan, dtype=np.float64)
+    if not len(points):
+        return out
+    neighbors = min(neighbors, len(points))
+    # Bound the temporary pairwise distance matrix for dense floorplans.
+    chunk_size = max(1, min(8192, 1_000_000 // len(points)))
     for start in range(0, targets.shape[0], chunk_size):
         stop = min(start + chunk_size, targets.shape[0])
         delta = targets[start:stop, np.newaxis, :] - points[np.newaxis, :, :]
@@ -459,12 +505,20 @@ def _idw_interpolate(
         nearest = np.argpartition(distance, kth=neighbors - 1, axis=1)[:, :neighbors]
         nearest_distance = np.take_along_axis(distance, nearest, axis=1)
         nearest_values = values[nearest]
-        exact = nearest_distance[:, 0] <= 1e-9
-        weights = 1.0 / np.maximum(nearest_distance, 1e-9) ** power
-        interpolated = np.sum(weights * nearest_values, axis=1) / np.sum(weights, axis=1)
-        if np.any(exact):
-            interpolated[exact] = nearest_values[exact, 0]
-        out[start:stop] = interpolated
+        # argpartition does not guarantee the closest point is in column zero.
+        exact = nearest_distance <= 1e-9
+        safe = np.maximum(nearest_distance, 1e-9)
+        weights = (safe.min(axis=1, keepdims=True) / safe) ** power
+        weights = np.where(exact.any(axis=1, keepdims=True), exact, weights)
+        if max_extrapolation_m is not None:
+            weights[nearest_distance > max_extrapolation_m] = 0
+        mass = weights.sum(axis=1)
+        np.divide(
+            (weights * nearest_values).sum(axis=1),
+            mass,
+            out=out[start:stop],
+            where=mass > 0,
+        )
     return out
 
 
@@ -590,11 +644,10 @@ def _read_rss_by_ue_bs(
     if normalized not in h5:
         msg = f"Missing RSS dataset /{normalized}"
         raise KeyError(msg)
-    data = np.asarray(h5[normalized][()])
-    if data.ndim == 3:
-        if snapshot_index >= data.shape[0]:
-            raise IndexError(f"snapshot_index {snapshot_index} outside {data.shape}")
-        data = data[snapshot_index]
+    dataset = h5[normalized]
+    if dataset.ndim == 3 and snapshot_index >= dataset.shape[0]:
+        raise IndexError(f"snapshot_index {snapshot_index} outside {dataset.shape}")
+    data = np.asarray(dataset[snapshot_index] if dataset.ndim == 3 else dataset[()])
     if data.ndim != 2:
         msg = f"/{normalized} must have shape [snapshot,tx,rx] or [tx,rx], got {data.shape}"
         raise ValueError(msg)
@@ -607,20 +660,21 @@ def _read_valid_by_ue_bs(
     *,
     tx_role: str,
     rx_role: str,
+    snapshot_index: int = 0,
 ) -> np.ndarray:
-    if "observation/valid_mask" in h5:
-        valid = np.asarray(h5["observation/valid_mask"][()])
-        if valid.ndim == 3:
-            valid = valid[0]
-    elif "derived/link_valid_mask" in h5:
-        valid = np.asarray(h5["derived/link_valid_mask"][()])
-    else:
-        valid = np.ones(shape, dtype=np.bool_)
+    dataset = h5.get("observation/valid_mask")
+    if dataset is None:
+        dataset = h5.get("derived/link_valid_mask")
+    if dataset is None:
+        return np.ones(shape, dtype=np.bool_)
+    if dataset.ndim == 3 and snapshot_index >= dataset.shape[0]:
+        raise IndexError(f"snapshot_index {snapshot_index} outside {dataset.name} {dataset.shape}")
+    valid = np.asarray(dataset[snapshot_index] if dataset.ndim == 3 else dataset[()])
     if valid.shape != shape:
         if tx_role == "bs" and rx_role == "ue" and valid.T.shape == shape:
             valid = valid.T
         else:
-            valid = np.ones(shape, dtype=np.bool_)
+            raise ValueError(f"{dataset.name} shape {valid.shape} does not match RSS {shape}")
     return valid.astype(np.bool_, copy=False)
 
 
@@ -734,10 +788,10 @@ def _infer_grid_spacing(values: np.ndarray) -> float:
     return float(np.median(positive))
 
 
-def _summary_stats(values: np.ndarray) -> dict[str, float | int]:
+def _summary_stats(values: np.ndarray) -> dict[str, float | int | None]:
     finite = values[np.isfinite(values)]
     if finite.size == 0:
-        return {"count": 0, "min": float("nan"), "max": float("nan"), "mean": float("nan")}
+        return {"count": 0, "min": None, "max": None, "mean": None}
     return {
         "count": int(finite.size),
         "min": float(np.min(finite)),

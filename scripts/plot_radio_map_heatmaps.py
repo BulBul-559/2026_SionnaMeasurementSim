@@ -44,6 +44,11 @@ def main() -> int:
     parser.add_argument("--snapshot-index", type=int, default=0)
     parser.add_argument("--grid-resolution-m", type=float, default=None)
     parser.add_argument("--neighbors", type=int, default=8)
+    parser.add_argument(
+        "--max-extrapolation-m",
+        type=float,
+        help="Only use valid observations within this distance in meters. Default: no limit.",
+    )
     parser.add_argument("--idw-power", type=float, default=2.0)
     parser.add_argument("--heatmap-alpha", type=float, default=0.68)
     parser.add_argument("--point-size", type=float, default=16.0)
@@ -62,6 +67,7 @@ def main() -> int:
             value_dataset=args.dataset,
             grid_resolution_m=args.grid_resolution_m,
             interpolation_neighbors=args.neighbors,
+            max_extrapolation_m=args.max_extrapolation_m,
             interpolation_power=args.idw_power,
             heatmap_alpha=args.heatmap_alpha,
             point_size=args.point_size,

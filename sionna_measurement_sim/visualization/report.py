@@ -16,6 +16,7 @@ import numpy as np
 from sionna_measurement_sim.domain.array import ArraySpectrumConfig
 from sionna_measurement_sim.phy.spatial_spectrum import build_bartlett_spectrum
 from sionna_measurement_sim.visualization.config import VisualizationRunConfig
+from sionna_measurement_sim.visualization.preview import MAX_ELEMENTS, draw_preview
 from sionna_measurement_sim.visualization.radio_map import (
     RadioMapRenderConfig,
     generate_radio_map_heatmaps,
@@ -49,13 +50,13 @@ def generate_visualization_report(
         selected_plots = ("dataset_preview",)
 
     with h5py.File(hdf5_path, "r") as h5:
-        selection = select_visualization_links(
-            h5,
-            cfg,
-            bs_indices=bs_indices,
-            ue_indices=ue_indices,
-            mode=mode,
-        )
+        if set(selected_plots) <= {"dataset_preview", "full_summary"}:
+            selection = {"bs_indices": [], "ue_indices": [], "sampling": {"applied": False}}
+        else:
+            selection = select_visualization_links(
+                h5, cfg, bs_indices=bs_indices, ue_indices=ue_indices, mode=mode
+            )
+        selection["statistics"] = {}
         index: dict[str, Any] = {
             "hdf5_path": hdf5_path.as_posix(),
             "output_dir": output_dir.as_posix(),
@@ -63,6 +64,8 @@ def generate_visualization_report(
             "config": asdict(cfg),
             "selected_bs_indices": selection["bs_indices"],
             "selected_ue_indices": selection["ue_indices"],
+            "link_sampling": selection["sampling"],
+            "dataset_statistics": selection["statistics"],
             "generated_files": [],
             "skipped_plots": [],
         }
@@ -117,9 +120,13 @@ def select_visualization_links(
     if not bs and num_bs:
         bs = [0]
 
+    counts = _valid_counts(h5, bs, num_bs, num_ue, tx_role=tx_role)
+    policy = config.sample_policy
     if ue_indices is not None:
+        policy = "explicit"
         ue = _clip_unique(ue_indices, num_ue)[: config.max_ue]
     elif mode == "full":
+        policy = "all"
         ue = list(range(num_ue))
     elif config.sample_policy == "first":
         ue = list(range(min(num_ue, min(config.sample_ue_count, config.max_ue))))
@@ -127,15 +134,40 @@ def select_visualization_links(
         ue = _sample_ue_indices(
             h5,
             config,
-            bs,
+            counts,
             num_ue,
             tx_role=tx_role,
             rx_role=rx_role,
         )
     if not ue and num_ue:
         ue = [0]
+        policy = "fallback_first"
+    prefer = policy in {"valid_links_first", "spatially_spread_valid_links"}
+    if prefer and counts is None:
+        policy = "random" if policy == "valid_links_first" else "spatial_without_mask"
+    use_mask = prefer and counts is not None
+    selected_valid = int(np.count_nonzero(counts[ue])) if counts is not None else None
 
     return {
+        "sampling": {
+            "applied": True,
+            "scope": "link_examples_only",
+            "policy": policy,
+            "seed": config.random_seed,
+            "bs_total": num_bs,
+            "ue_total": num_ue,
+            "bs_selected": len(bs),
+            "ue_selected": len(ue),
+            "valid_mask": "/derived/link_valid_mask" if counts is not None else None,
+            "validity_used_for_sampling": use_mask,
+            "ue_with_any_valid_selected_bs": (
+                int(np.count_nonzero(counts)) if counts is not None else None
+            ),
+            "selected_ue_with_any_valid_selected_bs": selected_valid,
+            "fallback_ue_count": len(ue) - selected_valid if use_mask else None,
+            "selected_link_pairs": len(bs) * len(ue),
+            "selected_valid_link_pairs": int(counts[ue].sum()) if counts is not None else None,
+        },
         "bs_indices": [int(value) for value in bs],
         "ue_indices": [int(value) for value in ue],
         "tx_role": tx_role,
@@ -146,7 +178,7 @@ def select_visualization_links(
 def _sample_ue_indices(
     h5: h5py.File,
     config: VisualizationRunConfig,
-    bs: list[int],
+    counts: np.ndarray | None,
     num_ue: int,
     *,
     tx_role: str,
@@ -160,10 +192,9 @@ def _sample_ue_indices(
     candidates: np.ndarray
     if (
         config.sample_policy in ("valid_links_first", "spatially_spread_valid_links")
-        and "derived/link_valid_mask" in h5
+        and counts is not None
     ):
-        valid = np.asarray(h5["derived/link_valid_mask"][()])
-        candidates = _valid_ue_candidates(valid, bs, tx_role=tx_role, rx_role=rx_role)
+        candidates = np.flatnonzero(counts)
     else:
         candidates = np.arange(num_ue)
 
@@ -323,20 +354,36 @@ def _link_matrix_for_bs_ue(values: np.ndarray, selection: dict[str, Any]) -> np.
     return out
 
 
-def _valid_ue_candidates(
-    valid: np.ndarray,
-    bs: list[int],
-    *,
-    tx_role: str,
-    rx_role: str,
-) -> np.ndarray:
-    _ = rx_role
-    if not bs:
-        return np.array([], dtype=np.int64)
-    bs_array = np.asarray(bs, dtype=np.int64)
-    if tx_role == "bs":
-        return np.flatnonzero(np.any(valid[bs_array, :], axis=0))
-    return np.flatnonzero(np.any(valid[:, bs_array], axis=1))
+def _valid_counts(
+    h5: h5py.File, bs: list[int], num_bs: int, num_ue: int, *, tx_role: str
+) -> np.ndarray | None:
+    """Count valid selected base stations per UE without loading the full mask."""
+    if not bs or not num_ue or "derived/link_valid_mask" not in h5:
+        return None
+    mask = h5["derived/link_valid_mask"]
+    shape = (num_bs, num_ue) if tx_role == "bs" else (num_ue, num_bs)
+    if mask.shape != shape or mask.dtype.kind not in "bifu":
+        raise ValueError("invalid link_valid_mask axes or dtype")
+    counts = np.zeros(num_ue, dtype=np.int64)
+    for station in bs:
+        for start in range(0, num_ue, MAX_ELEMENTS):
+            rows = slice(start, start + MAX_ELEMENTS)
+            value = mask[station, rows] if tx_role == "bs" else mask[rows, station]
+            if not np.all((value == 0) | (value == 1)):
+                raise ValueError("link_valid_mask must contain only binary values")
+            counts[rows] += value.astype(bool)
+    return counts
+
+
+def _sampling_note(selection: dict[str, Any]) -> str:
+    policy = selection.get("sampling", {})
+    if not policy.get("applied"):
+        return ""
+    return (
+        f"\nLink examples only · {policy['policy']} · seed {policy['seed']} · "
+        f"UE {policy['ue_selected']}/{policy['ue_total']} · "
+        f"BS {policy['bs_selected']}/{policy['bs_total']}"
+    )
 
 
 def _dispatch_plot(
@@ -468,7 +515,10 @@ def _plot_iq_link_frequency(
         axis.set_xlabel("OFDM symbol")
         axis.set_ylabel("Subcarrier")
         figure.colorbar(mesh, ax=axis, shrink=0.82)
-    figure.suptitle(f"{dataset_path} TX {tx_idx} - RX {rx_idx} - RX ant 0")
+    figure.suptitle(
+        f"{dataset_path} TX {tx_idx} - RX {rx_idx} - RX ant 0" + _sampling_note(selection),
+        fontsize=10,
+    )
     return _save_figure(figure, output_dir / f"iq_link_frequency.{config.format}", config)
 
 
@@ -489,7 +539,7 @@ def _plot_iq_link_time(
         values,
         output_dir / f"iq_link_time.{config.format}",
         config,
-        title=f"{dataset_path} TX {tx_idx} - RX {rx_idx} - RX ant 0",
+        title=f"{dataset_path} TX {tx_idx} - RX {rx_idx} - RX ant 0" + _sampling_note(selection),
     )
 
 
@@ -1445,7 +1495,7 @@ def _plot_topology(
         )
     axis.set_xlabel("x [m]")
     axis.set_ylabel("y [m]")
-    axis.set_title("Topology Sample")
+    axis.set_title("Topology Sample" + _sampling_note(selection), fontsize=10)
     axis.set_aspect("equal", adjustable="box")
     axis.legend(loc="best")
     return _save_figure(figure, output_dir / f"topology.{config.format}", config)
@@ -1474,6 +1524,7 @@ def _plot_link_overview(
         ("path_count", h5["derived/path_count"][()]),
     )
     figure, axes = plt.subplots(1, 4, figsize=(15, 4), squeeze=False)
+    figure.suptitle("Link overview" + _sampling_note(selection), fontsize=10)
     for axis, (title, data) in zip(axes[0], datasets, strict=True):
         image = axis.imshow(
             _link_matrix_for_bs_ue(np.asarray(data), selection),
@@ -1999,22 +2050,31 @@ def _plot_full_summary(
     config: VisualizationRunConfig,
     **_: Any,
 ) -> Path:
-    figure, axes = plt.subplots(2, 2, figsize=(11, 8))
-    axes = axes.ravel()
-    if "derived/link_valid_mask" in h5:
-        valid = h5["derived/link_valid_mask"][()].astype(np.float32)
-        axes[0].imshow(valid, aspect="auto", origin="lower", interpolation="none")
-        axes[0].set_title("link_valid_mask")
-    if "derived/path_count" in h5:
-        axes[1].hist(h5["derived/path_count"][()].ravel(), bins=40)
-        axes[1].set_title("path_count distribution")
-    if "evaluation/nmse_db" in h5:
-        axes[2].hist(h5["evaluation/nmse_db"][()].ravel(), bins=40)
-        axes[2].set_title("NMSE distribution")
-    if "channel/truth/path_power_db" in h5:
-        axes[3].hist(h5["channel/truth/path_power_db"][()].ravel(), bins=40)
-        axes[3].set_title("path power distribution")
+    figure, axes = plt.subplots(2, 2, figsize=(12, 8))
+    paths = (
+        "derived/link_valid_mask",
+        "derived/path_count",
+        "evaluation/nmse_db",
+        "channel/truth/path_power_db",
+    )
+    for axis, path in zip(axes.ravel(), paths, strict=True):
+        dataset = h5.get(path)
+        if not _numeric(dataset):
+            reason = "missing" if dataset is None else "unsupported or null dataset"
+            axis.text(0.5, 0.5, f"/{path}\n{reason}", ha="center", transform=axis.transAxes)
+            selection["statistics"]["/" + path] = {"scope": "unavailable", "reason": reason}
+            continue
+        kind = "heatmap" if path.endswith("mask") else "hist"
+        selection["statistics"][dataset.name] = draw_preview(dataset, axis, kind, full=True)
     return _save_figure(figure, output_dir / f"full_summary.{config.format}", config)
+
+
+def _numeric(dataset: Any) -> bool:
+    return (
+        isinstance(dataset, h5py.Dataset)
+        and dataset.shape is not None
+        and dataset.dtype.kind in "biufc"
+    )
 
 
 def _plot_dataset_preview(
@@ -2031,25 +2091,16 @@ def _plot_dataset_preview(
     path = dataset_path.lstrip("/")
     if path not in h5:
         raise _SkipPlot(f"dataset not found: /{path}")
-    values = np.asarray(h5[path][()])
-    if values.dtype.kind == "c":
-        values = np.abs(values)
-    values = np.squeeze(values)
-    figure, axis = plt.subplots(figsize=(7, 5))
-    kind = plot_type
-    if kind == "auto":
-        kind = "hist" if values.ndim > 2 else "heatmap" if values.ndim == 2 else "line"
-    if kind == "hist":
-        axis.hist(values[np.isfinite(values)].ravel(), bins=50)
-    elif kind == "heatmap":
-        view = _last_two_dim_view(values)
-        image = axis.imshow(view, aspect="auto", origin="lower", interpolation="none")
-        figure.colorbar(image, ax=axis)
-    elif kind == "line":
-        axis.plot(np.ravel(values))
-    else:
+    dataset = h5[path]
+    if not _numeric(dataset):
+        raise _SkipPlot(f"numeric dataset required: /{path}")
+    if plot_type not in {"hist", "heatmap", "line", "auto"}:
         raise _SkipPlot(f"unsupported plot_type {plot_type!r}")
-    axis.set_title(f"/{path}")
+    panels = 2 if dataset.dtype.kind == "c" else 1
+    figure, axes = plt.subplots(1, panels, figsize=(6.5 * panels, 5), squeeze=False)
+    selection["statistics"][dataset.name] = draw_preview(
+        dataset, axes[0, 0], plot_type, phase_axis=axes[0, 1] if panels == 2 else None
+    )
     return _save_figure(figure, output_dir / f"dataset_preview.{config.format}", config)
 
 
@@ -2071,7 +2122,7 @@ def _plot_link_grid(
             axis = axes[row, col]
             draw_fn(axis, int(bs_idx), int(ue_idx))
             axis.set_title(f"UE {ue_idx} - BS {bs_idx}", fontsize=9)
-    figure.suptitle(title)
+    figure.suptitle(title + _sampling_note(selection), fontsize=10)
     return _save_figure(figure, output_path, config)
 
 
