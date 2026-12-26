@@ -12,7 +12,7 @@ import os
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,6 +21,7 @@ import h5py
 import numpy as np
 
 from sionna_measurement_sim import __version__
+from sionna_measurement_sim.io.manifest import write_manifest
 from sionna_measurement_sim.postprocess.cfr_scene_dataset import (
     SOURCE_SHARD_ID_DTYPE,
     SourceSceneRun,
@@ -46,6 +47,14 @@ from sionna_measurement_sim.postprocess.cfr_scene_dataset import (
     _write_scalar,
     _write_string,
     discover_source_scene_runs,
+)
+from sionna_measurement_sim.postprocess.source_integrity import (
+    UplinkShardCheck,
+    check_reusable_output,
+    export_dataset,
+    scene_receipt,
+    source_digest,
+    source_stamps,
 )
 
 RT_LABEL_SCENE_CONTRACT_NAME = "sionna_rt_label_scene_dataset"
@@ -166,6 +175,7 @@ class RTLabelSceneResult:
     path_power_max_db: float | None = None
     path_power_quantiles_db: dict[str, float] = field(default_factory=dict)
     error: str = ""
+    receipt: dict = field(default_factory=dict, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -199,13 +209,7 @@ def build_rt_label_scene_dataset(
 ) -> RTLabelSceneDatasetResult:
     """Build a scene-level RT labels dataset from raw sharded run outputs."""
 
-    start = time.perf_counter()
     _validate_build_config(config)
-    output_root = Path(config.output_root)
-    (output_root / "scenes").mkdir(parents=True, exist_ok=True)
-    if config.copy_assets:
-        (output_root / "assets").mkdir(parents=True, exist_ok=True)
-
     runs = discover_source_scene_runs(
         input_root=config.input_root,
         run_dirs=config.run_dirs,
@@ -214,9 +218,16 @@ def build_rt_label_scene_dataset(
         limit=config.limit,
     )
 
+    return export_dataset(config, runs, _build)
+
+
+def _build(config, runs, output_root: Path, prior):
+    start = time.perf_counter()
+    (output_root / "scenes").mkdir()
     worker_payloads = [
         _WorkerConfig(
             run=run,
+            previous=prior.get(run.scene_id),
             output_root=output_root,
             overwrite=config.overwrite,
             skip_existing=config.skip_existing,
@@ -244,7 +255,11 @@ def build_rt_label_scene_dataset(
                 results[futures[future]] = future.result()
         scene_results = tuple(result for result in results if result is not None)
 
-    index_paths = _write_global_indexes(output_root, scene_results, config.link_index_format)
+    complete = bool(scene_results) and all(r.status != "failed" for r in scene_results)
+    index_paths = (
+        _write_global_indexes(output_root, scene_results, config.link_index_format)
+        if complete else {}
+    )
     manifest_path = _write_dataset_manifest(
         output_root=output_root,
         config=config,
@@ -327,6 +342,7 @@ def validate_rt_label_scene_h5(path: str | Path) -> None:
 @dataclass(frozen=True)
 class _WorkerConfig:
     run: SourceSceneRun
+    previous: tuple[Path, dict | None] | None
     output_root: Path
     overwrite: bool
     skip_existing: bool
@@ -377,14 +393,6 @@ def _process_scene(config: _WorkerConfig, start: float) -> RTLabelSceneResult:
     run = config.run
     scene_id = run.scene_id
     output_path = config.output_root / "scenes" / f"{scene_id}.h5"
-    if output_path.exists():
-        if config.overwrite:
-            output_path.unlink()
-        elif config.skip_existing:
-            return _result_from_existing_scene(run, output_path, start)
-        else:
-            msg = f"Output scene H5 already exists: {output_path}"
-            raise FileExistsError(msg)
 
     manifest = json.loads(run.manifest_path.read_text(encoding="utf-8"))
     source_entries = list(manifest.get("results", []))
@@ -403,12 +411,21 @@ def _process_scene(config: _WorkerConfig, start: float) -> RTLabelSceneResult:
         run.scene_file or _optional_path(manifest.get("scene_file"))
     )
 
-    source_layout = _inspect_source_layout(source_entries, source_paths)
+    source_layout = _inspect_source_layout(source_entries, source_paths, scene_id=scene_id)
     assets = _collect_scene_assets(
         label_file=label_file,
         scene_file=scene_file,
         label_name=config.label_name,
     )
+    sources = source_stamps(config, manifest, source_paths, assets)
+    fingerprint = source_digest(config, manifest, source_paths, assets)
+    if config.previous:
+        previous, _ = config.previous
+        if not config.skip_existing:
+            raise FileExistsError(f"Output scene H5 already exists: {previous}")
+        receipt = scene_receipt(config, previous, assets, sources)
+        check_reusable_output(previous, fingerprint)
+        return replace(_result_from_existing_scene(run, previous, start), receipt=receipt)
     room_layout = _extract_room_layout(assets.label_file)
 
     tmp_path = output_path.with_name(f".{output_path.name}.{os.getpid()}.tmp")
@@ -427,15 +444,15 @@ def _process_scene(config: _WorkerConfig, start: float) -> RTLabelSceneResult:
             room_layout=room_layout,
             config=config,
         )
+        with h5py.File(tmp_path, "r+") as staged:
+            staged.attrs["source_sha256"] = fingerprint
+        if config.validate:
+            validate_rt_label_scene_h5(tmp_path)
+        if config.copy_assets:
+            _copy_scene_assets(config.output_root, scene_id, assets)
         os.replace(tmp_path, output_path)
     finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
-
-    if config.copy_assets:
-        _copy_scene_assets(config.output_root, scene_id, assets)
-    if config.validate:
-        validate_rt_label_scene_h5(output_path)
+        tmp_path.unlink(missing_ok=True)
 
     with h5py.File(output_path, "r") as h5:
         power = np.asarray(h5["labels/link/path_power_db"][()])
@@ -443,6 +460,7 @@ def _process_scene(config: _WorkerConfig, start: float) -> RTLabelSceneResult:
         return RTLabelSceneResult(
             scene_id=scene_id,
             status="completed",
+            receipt=scene_receipt(config, output_path, assets, sources),
             h5_path=output_path,
             num_links=int(h5["link_id"].shape[0]),
             valid_link_count=int(np.count_nonzero(valid)),
@@ -464,14 +482,17 @@ def _process_scene(config: _WorkerConfig, start: float) -> RTLabelSceneResult:
 def _inspect_source_layout(
     entries: list[dict[str, Any]],
     source_paths: tuple[Path, ...],
+    *,
+    scene_id: str | None = None,
 ) -> _SourceLayout:
+    checks = UplinkShardCheck(scene_id)
     link_count = 0
     tx_total = 0
     rx_count = -1
     tx_role = rx_role = ""
     label_specs: tuple[_DatasetSpec, ...] | None = None
     expected_names: tuple[str, ...] | None = None
-    for _entry, source_path in zip(entries, source_paths, strict=True):
+    for entry, source_path in zip(entries, source_paths, strict=True):
         with h5py.File(source_path, "r") as h5:
             if "labels/link" not in h5:
                 msg = f"{source_path}: missing /labels/link"
@@ -481,6 +502,7 @@ def _inspect_source_layout(
                 if name not in group:
                     msg = f"{source_path}: missing /labels/link/{name}"
                     raise ValueError(msg)
+            checks.add(h5, entry, labels=True)
             shard_link_count = int(group["link_index"].shape[0])
             for name, dataset in group.items():
                 if dataset.shape[0] != shard_link_count:
@@ -515,6 +537,7 @@ def _inspect_source_layout(
             link_count += shard_link_count
             if "topology/tx_positions_m" in h5:
                 tx_total += int(h5["topology/tx_positions_m"].shape[0])
+    checks.finish()
     if label_specs is None:
         msg = "No source label datasets found"
         raise ValueError(msg)
@@ -945,7 +968,7 @@ def _write_global_indexes(
     room_cursor = 0
     for row, result in enumerate(indexed):
         assert result.h5_path is not None
-        h5_path = _relative_or_absolute(result.h5_path, output_root)
+        h5_path = f"scenes/{result.scene_id}.h5"
         scene_ids.append(result.scene_id)
         h5_paths.append(h5_path)
         with h5py.File(result.h5_path, "r") as h5:
@@ -1250,7 +1273,7 @@ def _write_dataset_manifest(
         "producer": f"sionna_measurement_sim {__version__}",
         "command": list(config.command or sys.argv),
         "input_root": config.input_root.as_posix() if config.input_root else "",
-        "output_root": output_root.as_posix(),
+        "output_root": Path(config.output_root).as_posix(),
         "scene_count": len(scene_results),
         "completed": sum(1 for result in scene_results if result.status == "completed"),
         "failed": sum(1 for result in scene_results if result.status == "failed"),
@@ -1269,16 +1292,17 @@ def _write_dataset_manifest(
         ),
         "scenes": [_scene_result_to_manifest(result, output_root) for result in scene_results],
     }
-    path = output_root / "manifest.json"
-    path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
-    return path
+    published = scene_results and not manifest["failed"]
+    return write_manifest(
+        output_root / ("manifest.json" if published else "manifest.failed.json"), manifest
+    )
 
 
 def _scene_result_to_manifest(result: RTLabelSceneResult, output_root: Path) -> dict[str, Any]:
     return {
         "scene_id": result.scene_id,
         "status": result.status,
-        "h5_path": _relative_or_absolute(result.h5_path, output_root) if result.h5_path else "",
+        "h5_path": f"scenes/{result.scene_id}.h5" if result.h5_path else "",
         "num_links": result.num_links,
         "valid_link_count": result.valid_link_count,
         "label_dataset_count": result.label_dataset_count,

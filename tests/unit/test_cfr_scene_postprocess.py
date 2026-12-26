@@ -6,6 +6,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 import pyarrow.parquet as pq
+import pytest
 import torch
 
 from sionna_measurement_sim.postprocess import (
@@ -167,6 +168,78 @@ def test_build_cfr_scene_dataset_discovers_completed_scene_index_runs(tmp_path: 
 
     assert result.completed == 1
     assert (tmp_path / "dataset" / "scenes" / "front3d_fake.h5").exists()
+
+
+@pytest.mark.parametrize("defect", ["axis", "missing", "duplicate", "count", "role"])
+def test_scene_rejects_invalid_source_layout(tmp_path: Path, defect: str):
+    run = _write_fake_cfr_truth_run(tmp_path)
+    source = run / "manifest/manifest.json"
+    manifest = json.loads(source.read_text())
+    row = manifest["results"][1]
+    with h5py.File(row["result_h5"], "r+") as h5:
+        if defect == "axis":
+            h5["frequency/frequencies_hz"][:] += 1e6
+        elif defect == "missing":
+            del h5["shard/global_tx_indices"]
+            del row["global_tx_indices"]
+        elif defect == "duplicate":
+            row["global_tx_indices"] = [10]
+            h5["shard/global_tx_indices"][:] = [10]
+        elif defect == "count":
+            row["ue_count"] = 2
+        elif defect == "role":
+            h5["link/tx_role"][()] = "bs"
+    source.write_text(json.dumps(manifest))
+    root = tmp_path / "export"
+    result = build_cfr_scene_dataset(CFRSceneBuildConfig(run_dirs=(run,), output_root=root))
+    assert result.failed == 1
+    assert "ValueError" in result.scene_results[0].error
+    assert not (root / "scenes/front3d_fake.h5").exists()
+    assert not (root / "manifest.json").exists()
+
+
+def test_scene_reuse_and_interrupted_overwrite_keep_previous_output(tmp_path: Path, monkeypatch):
+    from sionna_measurement_sim.postprocess import cfr_scene_dataset as module
+
+    run = _write_fake_cfr_truth_run(tmp_path)
+    root = tmp_path / "export"
+    cfg = CFRSceneBuildConfig(run_dirs=(run,), output_root=root)
+    assert build_cfr_scene_dataset(cfg).completed == 1
+    assert build_cfr_scene_dataset(cfg).skipped == 1
+    target = root / "scenes/front3d_fake.h5"
+    previous = target.read_bytes()
+    published = (root / "manifest.json").read_bytes()
+    with h5py.File(run / "results/result_000.h5", "r+") as src:
+        src.attrs["revision"] = 2
+    assert build_cfr_scene_dataset(cfg).failed == 1
+
+    def fail_validation(path):
+        assert path != target
+        raise ValueError("validation interrupted")
+
+    monkeypatch.setattr(module, "validate_cfr_scene_h5", fail_validation)
+    failed = build_cfr_scene_dataset(
+        CFRSceneBuildConfig(run_dirs=(run,), output_root=root, overwrite=True)
+    )
+    assert failed.failed == 1
+    assert "validation interrupted" in failed.scene_results[0].error
+    assert target.read_bytes() == previous
+    assert (root / "manifest.json").read_bytes() == published
+
+
+def test_source_discovery_deduplicates_runs_and_reports_missing_files(tmp_path: Path):
+    from sionna_measurement_sim.postprocess.cfr_scene_dataset import discover_source_scene_runs
+
+    run = _write_fake_cfr_truth_run(tmp_path)
+    row = {"status": "skipped", "output_dir": str(run), "scene_key": "front3d_fake"}
+    queue = tmp_path / "scene_index_run_manifest.jsonl"
+    queue.write_text(json.dumps(row) + "\n")
+    assert len(discover_source_scene_runs(input_root=tmp_path)) == 1
+    queue.write_text(json.dumps(row) + "\n" + json.dumps(dict(row, status="completed")))
+    assert len(discover_source_scene_runs(input_root=tmp_path)) == 1
+    (run / "manifest/manifest.json").unlink()
+    with pytest.raises(FileNotFoundError):
+        discover_source_scene_runs(input_root=tmp_path)
 
 
 def _write_fake_cfr_truth_run(tmp_path: Path) -> Path:
@@ -338,3 +411,130 @@ def _write_shard(
         h5.create_dataset("antenna/rx_pattern", data="iso", dtype=h5py.string_dtype("utf-8"))
         h5.create_dataset("antenna/tx_polarization", data="V", dtype=h5py.string_dtype("utf-8"))
         h5.create_dataset("antenna/rx_polarization", data="V", dtype=h5py.string_dtype("utf-8"))
+
+
+@pytest.mark.parametrize("defect", ["nan", "finite", "asset", "no_pin"])
+def test_cfr_reuse_requires_matching_published_bytes(tmp_path: Path, defect):
+    run = _write_fake_cfr_truth_run(tmp_path)
+    root = tmp_path / "dataset"
+    cfg = CFRSceneBuildConfig(run_dirs=(run,), output_root=root)
+    result = build_cfr_scene_dataset(cfg)
+    assert result.completed == 1
+    target = root / "scenes/front3d_fake.h5"
+    if defect == "asset":
+        (root / "assets/front3d_fake/meta.json").write_text("{}")
+    elif defect == "no_pin":
+        manifest = json.loads(result.manifest_path.read_bytes())
+        del manifest["scenes"][0]["h5_sha256"]
+        result.manifest_path.write_text(json.dumps(manifest))
+    else:
+        with h5py.File(target, "r+") as h:
+            assert h["valid_mask"][0]
+            h["cfr"][0] = np.nan if defect == "nan" else 2.0
+    before = result.manifest_path.read_bytes()
+    reject = build_cfr_scene_dataset(cfg)
+    assert reject.failed == 1 and reject.skipped == 0
+    assert reject.manifest_path.name == "manifest.failed.json"
+    assert result.manifest_path.read_bytes() == before
+
+
+def test_missing_scene_and_overlapping_exports_rejected(tmp_path):
+    import fcntl
+    import os
+    from dataclasses import replace
+
+    run = _write_fake_cfr_truth_run(tmp_path)
+    root = tmp_path / "export"
+    cfg = CFRSceneBuildConfig(run_dirs=(run,), output_root=root)
+    with pytest.raises(ValueError, match="Missing selected scenes"):
+        build_cfr_scene_dataset(replace(cfg, scene_ids=("front3d_fake", "missing")))
+    root.mkdir()
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with pytest.raises(RuntimeError, match="already active"):
+            build_cfr_scene_dataset(cfg)
+    finally:
+        os.close(fd)
+    assert not list(root.iterdir())
+
+
+def test_two_scene_overwrite_is_all_or_nothing(tmp_path):
+    from dataclasses import replace
+    from hashlib import sha256
+
+    a = _write_fake_cfr_truth_run(tmp_path / "a")
+    b = _write_fake_cfr_truth_run(tmp_path / "b")
+    manifest = b / "manifest/manifest.json"
+    data = json.loads(manifest.read_bytes())
+    data["scene_id"] = "other"
+    manifest.write_text(json.dumps(data))
+    for entry in data["results"]:
+        with h5py.File(entry["result_h5"], "r+") as h:
+            if "scene/scene_id" in h:
+                del h["scene/scene_id"]
+                h["scene/scene_id"] = "other"
+
+    root = tmp_path / "export"
+    cfg = CFRSceneBuildConfig(run_dirs=(a, b), output_root=root, workers=2)
+    result = build_cfr_scene_dataset(cfg)
+    assert result.completed == 2
+    assert build_cfr_scene_dataset(cfg).skipped == 2
+    before = {p: sha256(p.read_bytes()).digest() for p in root.rglob("*") if p.is_file()}
+    with h5py.File(a / "results/result_000.h5", "r+") as h:
+        h["channel/truth/cfr"][0] = 12
+    with h5py.File(b / "results/result_000.h5", "r+") as h:
+        del h["channel/truth/cfr"]
+    rejected = build_cfr_scene_dataset(replace(cfg, overwrite=True))
+    assert rejected.failed and rejected.manifest_path.name == "manifest.failed.json"
+    assert all(sha256(p.read_bytes()).digest() == digest for p, digest in before.items())
+
+
+def test_interrupted_index_install_restores_prior_dataset(tmp_path, monkeypatch):
+    import os
+    from dataclasses import replace
+
+    run = _write_fake_cfr_truth_run(tmp_path)
+    root = tmp_path / "export"
+    cfg = CFRSceneBuildConfig(run_dirs=(run,), output_root=root)
+    assert build_cfr_scene_dataset(cfg).completed == 1
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    with h5py.File(run / "results/result_000.h5", "r+") as h:
+        h["channel/truth/cfr"][0] = 6
+    original = os.replace
+
+    def interrupted(source, destination):
+        staged = source.parent.name.startswith(".scene-export-")
+        if staged and destination == root / "link_index.parquet":
+            raise OSError("injected index installation failure")
+        original(source, destination)
+
+    monkeypatch.setattr(os, "replace", interrupted)
+    with pytest.raises(OSError, match="injected"):
+        build_cfr_scene_dataset(replace(cfg, overwrite=True))
+    assert all(p.read_bytes() == data for p, data in before.items())
+
+
+@pytest.mark.parametrize("kind", ["source", "reused"])
+def test_changed_file_while_building_indexes_prevents_publication(tmp_path, monkeypatch, kind):
+    from sionna_measurement_sim.postprocess import cfr_scene_dataset as module
+
+    run = _write_fake_cfr_truth_run(tmp_path)
+    root = tmp_path / "export"
+    cfg = CFRSceneBuildConfig(run_dirs=(run,), output_root=root)
+    assert build_cfr_scene_dataset(cfg).completed == 1
+    old = (root / "manifest.json").read_bytes()
+    indexer = module._write_global_indexes
+
+    def alter(*args):
+        indexes = indexer(*args)
+        source = run / "results/result_000.h5"
+        path = source if kind == "source" else root / "scenes/front3d_fake.h5"
+        with h5py.File(path, "r+") as h:
+            h.attrs["change"] = 1
+        return indexes
+
+    monkeypatch.setattr(module, "_write_global_indexes", alter)
+    with pytest.raises(ValueError, match="changed during export"):
+        build_cfr_scene_dataset(cfg)
+    assert (root / "manifest.json").read_bytes() == old

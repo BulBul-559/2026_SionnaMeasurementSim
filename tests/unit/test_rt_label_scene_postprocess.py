@@ -6,6 +6,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 import pyarrow.parquet as pq
+import pytest
 import torch
 
 from sionna_measurement_sim.postprocess import (
@@ -126,6 +127,67 @@ def test_build_rt_label_scene_dataset_writes_link_label_scene_h5(tmp_path: Path)
 
     source_after = sorted(path.relative_to(run_dir) for path in run_dir.rglob("*"))
     assert source_after == source_before
+
+
+@pytest.mark.parametrize("defect", ["axis", "missing", "duplicate", "count", "role", "label_id"])
+def test_scene_rejects_invalid_source_layout(tmp_path: Path, defect: str):
+    run = _write_fake_rt_label_run(tmp_path)
+    source = run / "manifest/manifest.json"
+    manifest = json.loads(source.read_text())
+    row = manifest["results"][1]
+    with h5py.File(row["result_h5"], "r+") as h5:
+        if defect == "axis":
+            h5["frequency/frequencies_hz"][:] += 1e6
+        elif defect == "missing":
+            del h5["shard/global_tx_indices"]
+            del row["global_tx_indices"]
+        elif defect == "duplicate":
+            row["global_tx_indices"] = [10]
+            h5["shard/global_tx_indices"][:] = [10]
+        elif defect == "count":
+            row["ue_count"] = 2
+        elif defect == "role":
+            h5["link/tx_role"][()] = "bs"
+        elif defect == "label_id":
+            h5["labels/link/global_tx_index"][0] = 5
+    source.write_text(json.dumps(manifest))
+    root = tmp_path / "export"
+    result = build_rt_label_scene_dataset(
+        RTLabelSceneBuildConfig(run_dirs=(run,), output_root=root)
+    )
+    assert result.failed == 1
+    assert "ValueError" in result.scene_results[0].error
+    assert not (root / "scenes/front3d_fake.h5").exists()
+    assert not (root / "manifest.json").exists()
+
+
+def test_scene_reuse_and_interrupted_overwrite_keep_previous_output(tmp_path: Path, monkeypatch):
+    from sionna_measurement_sim.postprocess import rt_label_scene_dataset as module
+
+    run = _write_fake_rt_label_run(tmp_path)
+    root = tmp_path / "export"
+    cfg = RTLabelSceneBuildConfig(run_dirs=(run,), output_root=root)
+    assert build_rt_label_scene_dataset(cfg).completed == 1
+    assert build_rt_label_scene_dataset(cfg).skipped == 1
+    target = root / "scenes/front3d_fake.h5"
+    previous = target.read_bytes()
+    published = (root / "manifest.json").read_bytes()
+    with h5py.File(run / "results/result_000.h5", "r+") as src:
+        src.attrs["revision"] = 2
+    assert build_rt_label_scene_dataset(cfg).failed == 1
+
+    def fail_validation(path):
+        assert path != target
+        raise ValueError("validation interrupted")
+
+    monkeypatch.setattr(module, "validate_rt_label_scene_h5", fail_validation)
+    failed = build_rt_label_scene_dataset(
+        RTLabelSceneBuildConfig(run_dirs=(run,), output_root=root, overwrite=True)
+    )
+    assert failed.failed == 1
+    assert "validation interrupted" in failed.scene_results[0].error
+    assert target.read_bytes() == previous
+    assert (root / "manifest.json").read_bytes() == published
 
 
 def _write_fake_rt_label_run(tmp_path: Path) -> Path:
@@ -331,3 +393,24 @@ def _write_label_shard(
                 dataset.attrs["unit"] = "rad"
             elif name == "path_power_db":
                 dataset.attrs["unit"] = "dB"
+
+
+def test_rt_label_reuse_checks_published_payload_and_assets(tmp_path):
+    from dataclasses import replace
+    from hashlib import sha256
+
+    run = _write_fake_rt_label_run(tmp_path)
+    root = tmp_path / "export"
+    cfg = RTLabelSceneBuildConfig(run_dirs=(run,), output_root=root)
+    result = build_rt_label_scene_dataset(cfg)
+    row = json.loads(result.manifest_path.read_bytes())["scenes"][0]
+    target = root / "scenes/front3d_fake.h5"
+    assert row["h5_sha256"] == sha256(target.read_bytes()).hexdigest()
+    image = root / "assets/front3d_fake/floorplan_1p60.png"
+    assert row["assets_sha256"][image.name] == sha256(image.read_bytes()).hexdigest()
+    with h5py.File(target, "r+") as h:
+        h["labels/link/path_power_db"][0] = -12
+    assert build_rt_label_scene_dataset(cfg).failed == 1
+    assert build_rt_label_scene_dataset(replace(cfg, overwrite=True)).completed == 1
+    image.unlink()
+    assert build_rt_label_scene_dataset(cfg).failed == 1

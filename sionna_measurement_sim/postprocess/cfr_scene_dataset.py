@@ -13,7 +13,7 @@ import shutil
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -22,6 +22,18 @@ import h5py
 import numpy as np
 
 from sionna_measurement_sim import __version__
+from sionna_measurement_sim.io.manifest import file_sha256, write_manifest
+from sionna_measurement_sim.postprocess.source_integrity import (
+    UplinkShardCheck,
+    check_reusable_output,
+    export_dataset,
+    scene_receipt,
+    source_digest,
+    source_stamps,
+)
+from sionna_measurement_sim.postprocess.source_integrity import (
+    read_global_indices as _read_global_indices,
+)
 
 CFR_SCENE_CONTRACT_NAME = "sionna_cfr_scene_dataset"
 CFR_SCENE_SCHEMA_VERSION = "0.2.0"
@@ -131,6 +143,7 @@ class CFRSceneResult:
     power_max_db: float | None = None
     power_quantiles_db: dict[str, float] = field(default_factory=dict)
     error: str = ""
+    receipt: dict = field(default_factory=dict, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -162,13 +175,7 @@ class CFRSceneDatasetResult:
 def build_cfr_scene_dataset(config: CFRSceneBuildConfig) -> CFRSceneDatasetResult:
     """Build a scene-level CFR truth dataset from raw sharded run outputs."""
 
-    start = time.perf_counter()
     _validate_build_config(config)
-    output_root = Path(config.output_root)
-    (output_root / "scenes").mkdir(parents=True, exist_ok=True)
-    if config.copy_assets:
-        (output_root / "assets").mkdir(parents=True, exist_ok=True)
-
     runs = discover_source_scene_runs(
         input_root=config.input_root,
         run_dirs=config.run_dirs,
@@ -177,9 +184,16 @@ def build_cfr_scene_dataset(config: CFRSceneBuildConfig) -> CFRSceneDatasetResul
         limit=config.limit,
     )
 
+    return export_dataset(config, runs, _build)
+
+
+def _build(config, runs, output_root: Path, prior):
+    start = time.perf_counter()
+    (output_root / "scenes").mkdir()
     worker_payloads = [
         _WorkerConfig(
             run=run,
+            previous=prior.get(run.scene_id),
             output_root=output_root,
             overwrite=config.overwrite,
             skip_existing=config.skip_existing,
@@ -207,7 +221,11 @@ def build_cfr_scene_dataset(config: CFRSceneBuildConfig) -> CFRSceneDatasetResul
                 results[futures[future]] = future.result()
         scene_results = tuple(result for result in results if result is not None)
 
-    index_paths = _write_global_indexes(output_root, scene_results, config.link_index_format)
+    complete = bool(scene_results) and all(r.status != "failed" for r in scene_results)
+    index_paths = (
+        _write_global_indexes(output_root, scene_results, config.link_index_format)
+        if complete else {}
+    )
     manifest_path = _write_dataset_manifest(
         output_root=output_root,
         config=config,
@@ -249,17 +267,28 @@ def discover_source_scene_runs(
                 if not line.strip():
                     continue
                 row = json.loads(line)
-                if row.get("status") != "completed":
+                if row.get("status") not in ("completed", "skipped"):
                     continue
                 scene_id = str(row.get("scene_key") or row.get("scene_id") or "")
                 if selected_ids and scene_id not in selected_ids:
                     continue
+                if row.get("pipeline_shards") and row["status"] == "completed":
+                    counts = [
+                        row.get(key) for key in (
+                            "planned_shard_count", "scheduled_shard_count", "completed_shard_count"
+                        )
+                    ]
+                    if not counts[0] or len(set(counts)) != 1:
+                        raise ValueError(f"Incomplete pipeline scene: {scene_id}")
                 run_dir = Path(str(row["output_dir"]))
+                path = Path(row.get("manifest_path") or run_dir / "manifest" / "manifest.json")
+                if row.get("manifest_sha256") and row["manifest_sha256"] != file_sha256(path):
+                    raise ValueError(f"Source manifest changed since publication: {path}")
                 runs.append(
                     SourceSceneRun(
                         scene_id=scene_id,
                         run_dir=run_dir,
-                        manifest_path=run_dir / "manifest" / "manifest.json",
+                        manifest_path=path,
                         label_file=Path(str(row["label_file"]))
                         if row.get("label_file")
                         else None,
@@ -270,11 +299,11 @@ def discover_source_scene_runs(
                         index=_optional_int(row.get("index")),
                     )
                 )
-        elif (root / "manifest" / "manifest.json").exists():
+        elif _run_manifest_path(root).exists():
             runs.append(_run_from_dir(root))
         elif (root / "runs").is_dir():
             for run_dir in sorted((root / "runs").iterdir()):
-                if (run_dir / "manifest" / "manifest.json").exists():
+                if _run_manifest_path(run_dir).exists():
                     run = _run_from_dir(run_dir)
                     if not selected_ids or run.scene_id in selected_ids:
                         runs.append(run)
@@ -285,9 +314,18 @@ def discover_source_scene_runs(
         msg = "Either input_root or run_dirs must be provided"
         raise ValueError(msg)
 
-    runs = [run for run in runs if run.manifest_path.exists()]
-    if selected_ids:
-        runs = [run for run in runs if run.scene_id in selected_ids]
+    unique: dict[str, SourceSceneRun] = {}
+    for run in runs:
+        if selected_ids and run.scene_id not in selected_ids:
+            continue
+        if not run.manifest_path.is_file():
+            raise FileNotFoundError(f"Missing source manifest: {run.manifest_path}")
+        if run.scene_id in unique and unique[run.scene_id] != run:
+            raise ValueError(f"Conflicting source runs for {run.scene_id}")
+        unique[run.scene_id] = run
+    if missing := selected_ids - unique.keys():
+        raise ValueError(f"Missing selected scenes: {sorted(missing)}")
+    runs = list(unique.values())
     if start_index:
         runs = runs[int(start_index) :]
     if limit is not None:
@@ -367,6 +405,7 @@ def validate_cfr_scene_h5(path: str | Path) -> None:
 @dataclass(frozen=True)
 class _WorkerConfig:
     run: SourceSceneRun
+    previous: tuple[Path, dict | None] | None
     output_root: Path
     overwrite: bool
     skip_existing: bool
@@ -399,14 +438,6 @@ def _process_scene(config: _WorkerConfig, start: float) -> CFRSceneResult:
     run = config.run
     scene_id = run.scene_id
     output_path = config.output_root / "scenes" / f"{scene_id}.h5"
-    if output_path.exists():
-        if config.overwrite:
-            output_path.unlink()
-        elif config.skip_existing:
-            return _result_from_existing_scene(run, output_path, start)
-        else:
-            msg = f"Output scene H5 already exists: {output_path}"
-            raise FileExistsError(msg)
 
     manifest = json.loads(run.manifest_path.read_text(encoding="utf-8"))
     source_entries = list(manifest.get("results", []))
@@ -424,12 +455,21 @@ def _process_scene(config: _WorkerConfig, start: float) -> CFRSceneResult:
     label_file = _resolve_optional_existing(label_file)
     scene_file = _resolve_optional_existing(scene_file)
 
-    source_layout = _inspect_source_layout(source_entries, source_paths)
+    source_layout = _inspect_source_layout(source_entries, source_paths, scene_id=scene_id)
     assets = _collect_scene_assets(
         label_file=label_file,
         scene_file=scene_file,
         label_name=config.label_name,
     )
+    sources = source_stamps(config, manifest, source_paths, assets)
+    fingerprint = source_digest(config, manifest, source_paths, assets)
+    if config.previous:
+        previous, _ = config.previous
+        if not config.skip_existing:
+            raise FileExistsError(f"Output scene H5 already exists: {previous}")
+        receipt = scene_receipt(config, previous, assets, sources)
+        check_reusable_output(previous, fingerprint)
+        return replace(_result_from_existing_scene(run, previous, start), receipt=receipt)
     room_layout = _extract_room_layout(assets.label_file)
 
     tmp_path = output_path.with_name(f".{output_path.name}.{os.getpid()}.tmp")
@@ -448,15 +488,15 @@ def _process_scene(config: _WorkerConfig, start: float) -> CFRSceneResult:
             room_layout=room_layout,
             config=config,
         )
+        with h5py.File(tmp_path, "r+") as staged:
+            staged.attrs["source_sha256"] = fingerprint
+        if config.validate:
+            validate_cfr_scene_h5(tmp_path)
+        if config.copy_assets:
+            _copy_scene_assets(config.output_root, scene_id, assets)
         os.replace(tmp_path, output_path)
     finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
-
-    if config.copy_assets:
-        _copy_scene_assets(config.output_root, scene_id, assets)
-    if config.validate:
-        validate_cfr_scene_h5(output_path)
+        tmp_path.unlink(missing_ok=True)
 
     with h5py.File(output_path, "r") as h5:
         power = np.asarray(h5["csi_power_db"][()])
@@ -465,6 +505,7 @@ def _process_scene(config: _WorkerConfig, start: float) -> CFRSceneResult:
         return CFRSceneResult(
             scene_id=scene_id,
             status="completed",
+            receipt=scene_receipt(config, output_path, assets, sources),
             h5_path=output_path,
             num_links=int(h5["cfr"].shape[0]),
             valid_link_count=int(np.count_nonzero(valid)),
@@ -1092,13 +1133,17 @@ def _optional_float(value: Any) -> float:
 def _inspect_source_layout(
     entries: list[dict[str, Any]],
     source_paths: tuple[Path, ...],
+    *,
+    scene_id: str | None = None,
 ) -> _SourceLayout:
+    checks = UplinkShardCheck(scene_id)
     link_count = 0
     tx_total = 0
     rx_count = rx_ant = tx_ant = subcarriers = -1
     tx_role = rx_role = ""
     for entry, source_path in zip(entries, source_paths, strict=True):
         with h5py.File(source_path, "r") as h5:
+            checks.add(h5, entry)
             cfr_shape = tuple(int(dim) for dim in h5["channel/truth/cfr"].shape)
             if len(cfr_shape) != 5:
                 msg = f"{source_path}: /channel/truth/cfr must be rank 5"
@@ -1121,9 +1166,7 @@ def _inspect_source_layout(
                 raise ValueError(msg)
             link_count += tx * rx
             tx_total += tx
-            if int(entry.get("ue_count", tx)) != tx:
-                # Fallback shards can have custom names but still expose local TX shape.
-                pass
+    checks.finish()
     return _SourceLayout(
         link_count=link_count,
         cfr_shape=(link_count, rx_ant, tx_ant, subcarriers),
@@ -1245,7 +1288,7 @@ def _write_global_indexes(
     room_cursor = 0
     for row, result in enumerate(indexed):
         assert result.h5_path is not None
-        h5_path = _relative_or_absolute(result.h5_path, output_root)
+        h5_path = f"scenes/{result.scene_id}.h5"
         scene_ids.append(result.scene_id)
         h5_paths.append(h5_path)
         with h5py.File(result.h5_path, "r") as h5:
@@ -1520,7 +1563,7 @@ def _write_dataset_manifest(
         "producer": f"sionna_measurement_sim {__version__}",
         "command": list(config.command or sys.argv),
         "input_root": config.input_root.as_posix() if config.input_root else "",
-        "output_root": output_root.as_posix(),
+        "output_root": Path(config.output_root).as_posix(),
         "scene_count": len(scene_results),
         "completed": sum(1 for result in scene_results if result.status == "completed"),
         "failed": sum(1 for result in scene_results if result.status == "failed"),
@@ -1539,16 +1582,17 @@ def _write_dataset_manifest(
         ),
         "scenes": [_scene_result_to_manifest(result, output_root) for result in scene_results],
     }
-    path = output_root / "manifest.json"
-    path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
-    return path
+    published = scene_results and not manifest["failed"]
+    return write_manifest(
+        output_root / ("manifest.json" if published else "manifest.failed.json"), manifest
+    )
 
 
 def _scene_result_to_manifest(result: CFRSceneResult, output_root: Path) -> dict[str, Any]:
     return {
         "scene_id": result.scene_id,
         "status": result.status,
-        "h5_path": _relative_or_absolute(result.h5_path, output_root) if result.h5_path else "",
+        "h5_path": f"scenes/{result.scene_id}.h5" if result.h5_path else "",
         "num_links": result.num_links,
         "valid_link_count": result.valid_link_count,
         "cfr_shape": list(result.cfr_shape),
@@ -1599,8 +1643,15 @@ def _result_from_existing_scene(
         )
 
 
+def _run_manifest_path(run_dir: Path) -> Path:
+    receipt = run_dir / "scene_publication.json"
+    if receipt.exists():
+        return run_dir / json.loads(receipt.read_text(encoding="utf-8"))["manifest_path"]
+    return run_dir / "manifest" / "manifest.json"
+
+
 def _run_from_dir(run_dir: Path) -> SourceSceneRun:
-    manifest_path = run_dir / "manifest" / "manifest.json"
+    manifest_path = _run_manifest_path(run_dir)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     scene_id = str(manifest.get("scene_id") or run_dir.name)
     return SourceSceneRun(
@@ -1632,21 +1683,6 @@ def _resolve_manifest_artifact(run_dir: Path, path: Path) -> Path:
         return candidate
     return path
 
-
-def _read_global_indices(
-    h5: h5py.File,
-    role: str,
-    entry: dict[str, Any],
-    expected: int,
-) -> np.ndarray:
-    h5_path = f"shard/global_{role}_indices"
-    if h5_path in h5:
-        values = np.asarray(h5[h5_path][()], dtype=np.int64)
-    else:
-        values = np.asarray(entry.get(f"global_{role}_indices", []), dtype=np.int64)
-    if values.shape != (expected,):
-        values = np.arange(expected, dtype=np.int64)
-    return values
 
 
 def _scene_metadata(
