@@ -1,0 +1,9 @@
+protocol: wifi_he_su
+tx_power_dbm: 0
+save_rx: true
+iq:
+  fft_size: 256
+  oversampling: 2
+  cp_length: 64
+  half_width: 16
+impairments: []

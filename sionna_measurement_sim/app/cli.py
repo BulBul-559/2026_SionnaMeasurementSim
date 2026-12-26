@@ -46,6 +46,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", default=None, help="YAML config file path")
 
     subparsers = parser.add_subparsers(dest="command")
+    from sionna_measurement_sim.app.pipeline import add_stage_parsers
+
+    add_stage_parsers(subparsers)
     add_benchmark_parser(subparsers)
     subparsers.add_parser(
         "preflight",
@@ -333,7 +336,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
+    from sionna_measurement_sim.app.pipeline import COMMANDS, run_stage
+
     args = parser.parse_args(argv)
+    if args.command in COMMANDS:
+        return run_stage(args)
 
     if args.command == "preflight":
         for key, value in collect_basic_environment().items():

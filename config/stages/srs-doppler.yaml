@@ -1,0 +1,18 @@
+# Requires a V3 uplink T with both cir and paths. Frame time zero is CP start.
+protocol: nr_srs
+spacing_hz: 30000
+num_prb: 4
+interpolation: linear
+srs:
+  sequence_type: nr_short
+  bwp_num_prb: 4
+  start_symbol: 12
+  num_srs_symbols: 2
+  comb_size: 2
+  comb_offset: 1
+channel_evolution: path_doppler
+iq:
+  fft_size: 64
+  cp_length: 16
+  half_width: 6
+save_rx: true

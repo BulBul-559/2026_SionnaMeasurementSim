@@ -1,0 +1,8 @@
+# Known symbol start, one stream. Select a published 4115sim-compatible truth.
+protocol: wifi_he_su
+spacing_hz: 78125
+ltf_type: 4
+gi_us: 3.2
+tx_power_dbm: 0
+save_rx: true
+impairments: []

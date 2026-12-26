@@ -1,0 +1,11 @@
+# One UE and one BS antenna. Requires published CIR. Use truth-siso.yaml.
+protocol: nr_pusch
+num_prb: 4
+spacing_hz: 30000
+tx_power_dbm: 0
+seed: 1
+save_rx: true
+pusch:
+  mcs_index: 14
+  dmrs_config_type: 1
+  dmrs_additional_position: 1

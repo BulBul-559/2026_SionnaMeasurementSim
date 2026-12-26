@@ -1,0 +1,10 @@
+protocol: nr_pusch_mimo
+spacing_hz: 30000
+num_prb: 4
+tx_ports: 2
+layers: 2
+tpmi: 0
+port_order: [0, 1]
+tx_power_dbm: 0
+seed: 1
+save_rx: true

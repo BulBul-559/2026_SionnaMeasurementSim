@@ -1,0 +1,7 @@
+protocol: nr_srs_joint
+spacing_hz: 30000
+num_prb: 4
+groups: [[0, 1]]
+tx_power_dbm: 0
+seed: 1
+save_rx: true

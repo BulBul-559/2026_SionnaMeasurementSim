@@ -1,0 +1,152 @@
+{
+  "recipes": [
+    {
+      "spec": {
+        "protocol": "nr_srs",
+        "spacing_hz": 30000,
+        "num_prb": 4,
+        "interpolation": "linear",
+        "save_rx": true
+      }
+    },
+    {
+      "spec": {
+        "protocol": "nr_srs",
+        "spacing_hz": 30000,
+        "num_prb": 4,
+        "interpolation": "linear",
+        "save_rx": true,
+        "impairments": [
+          {
+            "kind": "awgn",
+            "snr_db": 10
+          }
+        ]
+      }
+    },
+    {
+      "spec": {
+        "protocol": "nr_srs",
+        "spacing_hz": 30000,
+        "num_prb": 4,
+        "interpolation": "linear",
+        "save_rx": true,
+        "impairments": [
+          {
+            "kind": "awgn",
+            "snr_db": 20
+          }
+        ]
+      }
+    },
+    {
+      "spec": {
+        "protocol": "nr_srs",
+        "spacing_hz": 30000,
+        "num_prb": 4,
+        "interpolation": "linear",
+        "save_rx": true,
+        "impairments": [
+          {
+            "kind": "thermal_noise",
+            "temperature_k": 290,
+            "noise_figure_db": 5
+          }
+        ]
+      }
+    },
+    {
+      "spec": {
+        "protocol": "nr_srs",
+        "spacing_hz": 30000,
+        "num_prb": 4,
+        "interpolation": "linear",
+        "save_rx": true,
+        "iq": {
+          "fft_size": 64,
+          "cp_length": 16,
+          "half_width": 6
+        },
+        "impairments": [
+          {
+            "kind": "cfo",
+            "hz": 200
+          },
+          {
+            "kind": "thermal_noise",
+            "temperature_k": 290,
+            "noise_figure_db": 5
+          }
+        ]
+      },
+      "selected_observation_ids": [
+        3,
+        0
+      ]
+    },
+    {
+      "spec": {
+        "protocol": "nr_srs_joint",
+        "spacing_hz": 30000,
+        "num_prb": 4,
+        "groups": [
+          [
+            0,
+            1
+          ]
+        ],
+        "seed": 1,
+        "save_rx": true,
+        "impairments": [
+          {
+            "kind": "awgn",
+            "snr_db": 20
+          }
+        ]
+      }
+    },
+    {
+      "spec": {
+        "protocol": "nr_pusch_joint",
+        "spacing_hz": 30000,
+        "num_prb": 4,
+        "groups": [
+          [
+            0,
+            1
+          ]
+        ],
+        "seed": 1,
+        "save_rx": true,
+        "impairments": [
+          {
+            "kind": "awgn",
+            "snr_db": 10
+          }
+        ]
+      }
+    },
+    {
+      "spec": {
+        "protocol": "nr_pusch_joint",
+        "spacing_hz": 30000,
+        "num_prb": 4,
+        "groups": [
+          [
+            0,
+            1
+          ]
+        ],
+        "seed": 1,
+        "save_rx": true,
+        "impairments": [
+          {
+            "kind": "thermal_noise",
+            "temperature_k": 290,
+            "noise_figure_db": 5
+          }
+        ]
+      }
+    }
+  ]
+}

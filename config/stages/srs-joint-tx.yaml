@@ -1,0 +1,22 @@
+# Two UEs on complementary SRS combs. No RX impairment, so this capture can be replayed.
+protocol: nr_srs_joint
+spacing_hz: 30000
+num_prb: 4
+groups: [[0, 1]]
+tx_power_dbm: 0
+seed: 1
+save_rx: true
+iq:
+  fft_size: 64
+  oversampling: 2
+  cp_length: 16
+  half_width: 8
+tx_effects:
+  - tx_id: 0
+    effects:
+      - {kind: cfo, hz: 1300, phase_rad: 0.2}
+  - tx_id: 1
+    effects:
+      - {kind: iq_imbalance, gain_db: 0.7, phase_rad: 0.04}
+      - {kind: clip, amplitude: 0.9}
+impairments: []

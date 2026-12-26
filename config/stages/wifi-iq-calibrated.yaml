@@ -1,0 +1,18 @@
+# Replays wifi-iq-clean.yaml with the same sampling, timing and power.
+protocol: wifi_he_su
+tx_power_dbm: 0
+save_rx: true
+iq:
+  fft_size: 256
+  oversampling: 2
+  cp_length: 64
+  half_width: 16
+impairments:
+  - kind: thermal_noise
+    temperature_k: 290
+    noise_figure_db: 5
+  - kind: clock_sinc
+    ppm: 20
+    delay_samples: 0.5
+  - kind: clip_power
+    peak_power_dbm: -35

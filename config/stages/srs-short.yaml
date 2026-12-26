@@ -1,0 +1,16 @@
+# Explicit fixed 4 PRB short sequence, 24 tones per symbol on comb 2.
+protocol: nr_srs
+spacing_hz: 30000
+num_prb: 4
+tx_power_dbm: 10
+save_rx: true
+interpolation: linear
+srs:
+  sequence_type: nr_short
+  sequence_id: 7
+  start_symbol: 12
+  num_srs_symbols: 2
+  comb_size: 2
+  comb_offset: 1
+  bwp_start_prb: 0
+  bwp_num_prb: 4

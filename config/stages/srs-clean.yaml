@@ -1,0 +1,10 @@
+# Single-user SRS subset. Paired draws for SNR comparisons.
+protocol: nr_srs
+spacing_hz: 30000
+num_prb: 4
+tx_power_dbm: 0
+interpolation: linear
+save_rx: true
+trial_id: 0
+seed: 1
+impairments: []
