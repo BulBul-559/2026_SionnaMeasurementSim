@@ -9,7 +9,7 @@ import numpy as np
 from sionna_measurement_sim.domain.validation import require_shape
 
 _VALID_ORIENTATION_MODES = frozenset({"fixed", "look_at_first_peer", "look_at_centroid"})
-_VALID_PATTERNS = frozenset({"iso", "tr38901"})
+_VALID_PATTERNS = frozenset({"iso", "tr38901", "hw_dipole"})
 _VALID_POLARIZATIONS = frozenset({"V", "H", "cross", "single"})
 
 
