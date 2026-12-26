@@ -480,8 +480,8 @@ class SRSConfig(BaseModel):
             raise ValueError(
                 "phy.srs.trigger_mode must be aperiodic/periodic/semipersistent"
             )
-        if self.sequence_type not in ("zc_like", "nr_zc"):
-            raise ValueError("phy.srs.sequence_type must be zc_like/nr_zc")
+        if self.sequence_type not in ("zc_like", "nr_zc", "nr_short"):
+            raise ValueError("phy.srs.sequence_type must be zc_like/nr_zc/nr_short")
         if self.group_hopping not in ("disabled", "enabled"):
             raise ValueError("phy.srs.group_hopping must be disabled/enabled")
         if self.sequence_hopping not in ("disabled", "enabled"):

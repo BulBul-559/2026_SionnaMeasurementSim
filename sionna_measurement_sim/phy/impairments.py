@@ -18,6 +18,7 @@ class ImpairmentConfig:
     timing_offset_samples: float | None = None
     agc_gain_db: float = 0.0
     clipping_threshold: float | None = None
+    awgn_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -47,12 +48,12 @@ def apply_base_impairments(
     snapshot, tx, rx = cfr.shape[:3]
     link_shape = (snapshot, tx, rx)
 
-    td = torch.fft.ifft(cfr, n=fft_size, dim=-1, norm="backward")
-
     cfo_hz = _sample_constant_or_zero(link_shape, config.cfo_hz, device)
-    td = _apply_cfo_time_domain(td, cfo_hz, sample_rate_hz)
-
-    cfr_impaired = torch.fft.fft(td, n=fft_size, dim=-1, norm="backward")
+    cfr_impaired = cfr
+    if config.cfo_hz:
+        td = torch.fft.ifft(cfr, n=fft_size, dim=-1, norm="backward")
+        td = _apply_cfo_time_domain(td, cfo_hz, sample_rate_hz)
+        cfr_impaired = torch.fft.fft(td, n=fft_size, dim=-1, norm="backward")
 
     sfo_ppm = _sample_constant_or_zero(link_shape, config.sfo_ppm, device)
     cfr_impaired = _apply_sfo(cfr_impaired, sfo_ppm)

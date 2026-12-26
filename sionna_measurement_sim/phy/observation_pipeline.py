@@ -76,11 +76,16 @@ def run_awgn_ls_observation(
 
     signal_dims = tuple(range(3, snapshot_h.ndim))
     signal_power = torch.mean(torch.abs(snapshot_h) ** 2, dim=signal_dims, keepdim=True)
-    noise_power = signal_power / (10.0 ** (config.snr_db / 10.0))
-    noise = torch.sqrt(noise_power / 2.0) * (
-        torch.randn_like(snapshot_h.real) + 1j * torch.randn_like(snapshot_h.real)
-    )
-    cfr_est = snapshot_h + noise.to(torch.complex64)
+    awgn_enabled = getattr(config.impairment, "awgn_enabled", True)
+    if awgn_enabled:
+        noise_power = signal_power / (10.0 ** (config.snr_db / 10.0))
+        noise = torch.sqrt(noise_power / 2.0) * (
+            torch.randn_like(snapshot_h.real) + 1j * torch.randn_like(snapshot_h.real)
+        )
+        cfr_est = snapshot_h + noise.to(torch.complex64)
+    else:
+        noise_power = torch.zeros_like(signal_power)
+        cfr_est = snapshot_h
 
     # NMSE vs impaired channel (isolates AWGN)
     error_awgn = cfr_est - snapshot_h
@@ -105,7 +110,7 @@ def run_awgn_ls_observation(
     correlation = _correlation(snapshot_h, cfr_est, signal_dims)
 
     link_shape = cfr_est.shape[:3]
-    snr = torch.full(link_shape, config.snr_db, dtype=torch.float32)
+    snr = torch.full(link_shape, config.snr_db if awgn_enabled else torch.nan, dtype=torch.float32)
     squeeze_count = snapshot_h.ndim - 3
     signal_power_link = signal_power
     for _ in range(squeeze_count):
@@ -165,6 +170,7 @@ def run_awgn_ls_observation(
 
     observation = ObservationResult(
         cfr_est=cfr_est.numpy(),
+        awgn_enabled=awgn_enabled,
         valid_mask=valid_mask,
         detection_success=detection_success,
         estimation_success=estimation_success,
@@ -211,7 +217,11 @@ def _build_impairment_spec(config: ImpairmentConfig, snr_db: float) -> Impairmen
     return ImpairmentSpec(
         model_version="phase5_base_impairments_v1",
         random_seed=config.random_seed,
-        awgn_config=json.dumps({"snr_db": snr_db}, sort_keys=True),
+        awgn_config=json.dumps(
+            {"enabled": True, "snr_db": snr_db} if config.awgn_enabled
+            else {"enabled": False, "snr_db": None, "noise_variance": 0.0},
+            sort_keys=True,
+        ),
         cfo_sfo_config=json.dumps({**cfo, **sfo, **timing}, sort_keys=True),
         phase_noise_config=json.dumps(phase, sort_keys=True),
         iq_imbalance_config=json.dumps({}, sort_keys=True),

@@ -107,7 +107,7 @@ def test_ranging_failure_outputs_nan_and_false_success():
     assert result.selected_delay_bin[0, 0, 0] == -1
 
 
-def test_pdp_peak_masks_links_without_finite_truth_delay():
+def test_pdp_peak_estimates_without_finite_truth_delay():
     frequency = _grid()
     cfr = _single_path_cfr(50e-9)
 
@@ -118,14 +118,14 @@ def test_pdp_peak_masks_links_without_finite_truth_delay():
         PdpPeakRangingConfig(min_peak_snr_db=0.0),
     )
 
-    assert not result.detection_success[0, 0, 0]
-    assert np.isnan(result.toa_est_s[0, 0, 0])
-    assert np.isnan(result.one_way_range_est_m[0, 0, 0])
+    assert result.detection_success[0, 0, 0]
+    assert result.toa_est_s[0, 0, 0] == pytest.approx(50e-9, abs=2e-9)
+    assert np.isfinite(result.one_way_range_est_m[0, 0, 0])
     assert np.isnan(result.range_error_m[0, 0, 0])
-    assert result.selected_delay_bin[0, 0, 0] == -1
+    assert result.selected_delay_bin[0, 0, 0] >= 0
 
 
-def test_phase_slope_masks_links_without_finite_truth_delay():
+def test_phase_slope_estimates_without_finite_truth_delay():
     frequency = _grid()
     cfr = _single_path_cfr(50e-9)
 
@@ -136,11 +136,11 @@ def test_phase_slope_masks_links_without_finite_truth_delay():
         PhaseSlopeRangingConfig(),
     )
 
-    assert not result.detection_success[0, 0, 0]
-    assert np.isnan(result.toa_est_s[0, 0, 0])
-    assert np.isnan(result.one_way_range_est_m[0, 0, 0])
+    assert result.detection_success[0, 0, 0]
+    assert result.toa_est_s[0, 0, 0] == pytest.approx(50e-9, abs=2e-9)
+    assert np.isfinite(result.one_way_range_est_m[0, 0, 0])
     assert np.isnan(result.range_error_m[0, 0, 0])
-    assert np.isnan(result.fit_residual_rad[0, 0, 0])
+    assert np.isfinite(result.fit_residual_rad[0, 0, 0])
 
 
 def test_ranging_runner_requires_observation_when_enabled():

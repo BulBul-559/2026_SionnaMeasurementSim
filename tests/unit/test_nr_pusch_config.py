@@ -445,7 +445,8 @@ class TestRunNRPUSCHObservation:
         ev = result["evaluation"]
         assert np.all(np.isfinite(ev.nmse_db))
         assert np.all(np.isfinite(ev.correlation))
-        assert ev.detection_rate >= 0.0
+        assert ev.detection_rate is None
+        assert not result["observation"].detection_available
 
     def test_pusch_config_snapshot_matches_phy_config(self):
         cir_coeff = np.ones((1, 1, 1, 2, 2, 2), dtype=np.complex64)

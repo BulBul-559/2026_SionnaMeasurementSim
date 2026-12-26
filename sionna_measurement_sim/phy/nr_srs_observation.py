@@ -25,6 +25,7 @@ from sionna_measurement_sim.phy.nr_srs_resources import (
     build_srs_resource,
     resolve_srs_resource_config,
 )
+from sionna_measurement_sim.phy.nr_srs_short import short_period
 from sionna_measurement_sim.phy.power import (
     compute_uplink_power,
     noise_mode_from_config,
@@ -209,6 +210,7 @@ def run_nr_srs_observation(
     with _span(tracer, "nr_srs.domain_models"):
         observation = ObservationResult(
             cfr_est=cfr_est,
+            awgn_enabled=impairment_chain.awgn_enabled,
             valid_mask=valid_mask,
             detection_success=valid_mask.copy(),
             estimation_success=valid_mask.copy(),
@@ -785,7 +787,7 @@ def _estimate_cyclic_shift_resource_cfr(
 ) -> np.ndarray:
     output.fill(0.0)
     scale = np.asarray(power_scale_linear, dtype=np.float32)
-    window_cache: dict[int, np.ndarray] = {}
+    window_cache: dict[int, np.ndarray] = {}  # Local symbol fixes RE count and active ports.
     for port in range(srs_resource.pilot_symbols.shape[0]):
         port_scale = np.maximum(scale[:, :, port], np.float32(1e-12))
         for local_symbol, symbol in enumerate(srs_resource.srs_symbol_indices):
@@ -801,13 +803,15 @@ def _estimate_cyclic_shift_resource_cfr(
                 / port_scale[:, :, np.newaxis, np.newaxis, np.newaxis]
             )
             n_re = int(re_indices.size)
-            if n_re not in window_cache:
-                window_cache[n_re] = _cyclic_shift_delay_window(
-                    srs_resource.cyclic_shift_indices,
-                    n_re,
+            if local_symbol not in window_cache:
+                active = srs_resource.port_tx_ant_map[:, local_symbol] >= 0
+                cfg = srs_resource.config
+                period = short_period(cfg.comb_size) if cfg.sequence_type == "nr_short" else 12
+                window_cache[local_symbol] = _cyclic_shift_delay_window(
+                    srs_resource.cyclic_shift_indices[active], n_re, period
                 )
             delay = np.fft.ifft(mixed, axis=-1)
-            estimate = np.fft.fft(delay * window_cache[n_re], axis=-1).astype(
+            estimate = np.fft.fft(delay * window_cache[local_symbol], axis=-1).astype(
                 np.complex64,
                 copy=False,
             )
@@ -903,7 +907,9 @@ def _resource_local_symbol_indices(srs_resource: NRSRSResource) -> np.ndarray:
     )
 
 
-def _cyclic_shift_delay_window(cyclic_shifts: np.ndarray, n_re: int) -> np.ndarray:
+def _cyclic_shift_delay_window(
+    cyclic_shifts: np.ndarray, n_re: int, period: int = 12
+) -> np.ndarray:
     if n_re < 1:
         raise ValueError("SRS resource must have at least one RE")
     shifts = np.asarray(cyclic_shifts, dtype=np.int32)
@@ -913,10 +919,10 @@ def _cyclic_shift_delay_window(cyclic_shifts: np.ndarray, n_re: int) -> np.ndarr
         distances: list[int] = []
         for idx, left in enumerate(shifts):
             for right in shifts[idx + 1:]:
-                delta = int(abs(int(left) - int(right))) % 12
+                delta = int(abs(int(left) - int(right))) % period
                 if delta == 0:
                     continue
-                bin_delta = int(round(n_re * min(delta, 12 - delta) / 12.0))
+                bin_delta = int(round(n_re * min(delta, period - delta) / period))
                 if bin_delta > 0:
                     distances.append(bin_delta)
         width = max(1, min(distances) // 2) if distances else max(1, n_re // 8)

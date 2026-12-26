@@ -211,8 +211,11 @@ def build_mimo_detector(
 
         num_tx = stream_management.num_tx
         num_layers = stream_management.num_streams_per_tx
+        # Match the detector's finite QAM search space before instantiating it.
+        streams = int(num_tx * num_layers)
+        candidates = 1 << min(6, streams * int(num_bits_per_symbol))
         return KBestDetector(
-            "bit", num_tx * num_layers, 64,  # output, num_streams, k
+            "bit", streams, candidates,  # output, num_streams, k
             resource_grid, stream_management,
             "qam", num_bits_per_symbol,
         )
@@ -281,6 +284,8 @@ def _run_nr_pusch_observation_impl(
     mimo_detector_type = getattr(phy_config, "mimo_detector", "lmmse")
     channel_estimator_type = getattr(phy_config, "channel_estimator", "pusch_ls")
     receiver_failure_policy = getattr(phy_config, "receiver_failure_policy", "fail_fast")
+    if receiver_failure_policy not in ("fail_fast", "mark_invalid"):
+        raise ValueError(f"unknown receiver_failure_policy: {receiver_failure_policy}")
     requested_batch_size = _get_nr_pusch_batch_size(phy_config)
     snr_db = getattr(phy_config, "snr_db", None)
     if snr_db is None:
@@ -355,14 +360,20 @@ def _run_nr_pusch_observation_impl(
     )
 
     # 4. Build PUSCH receiver ────────────────────────────────────────
-    from sionna.phy.nr import PUSCHReceiver
+    from sionna.phy.nr import PUSCHReceiver, TBDecoder
 
+    from sionna_measurement_sim.phy.pusch_receiver import _check_llrs
+
+    # Guard the soft input before LDPC. A decoder fed NaNs can return a
+    # perfectly valid CRC for a fabricated all-zero transport block.
+    tb_decoder = TBDecoder(tx._tb_encoder, precision=tx.precision, device=tx.device)
+    tb_decoder.register_forward_pre_hook(_check_llrs)
     rx = PUSCHReceiver(
         pusch_transmitter=tx,
         channel_estimator="perfect" if perfect_csi else None,
         mimo_detector=mimo_detector,
         stream_management=stream_mgmt,
-        tb_decoder=None,
+        tb_decoder=tb_decoder,
         return_tb_crc_status=True,
         input_domain="freq",
     )
@@ -370,6 +381,9 @@ def _run_nr_pusch_observation_impl(
 
     # 5. Noise power ─────────────────────────────────────────────────
     ebno_db = getattr(phy_config, "ebno_db", None)
+    impairment_config = getattr(phy_config, "impairment_config", None)
+    if not getattr(impairment_config, "awgn_enabled", True):
+        ebno_db = None
     if ebno_db is not None:
         from sionna.phy.utils import ebnodb2no
 
@@ -391,7 +405,8 @@ def _run_nr_pusch_observation_impl(
         fft_size=num_subcarriers,
         sample_rate_hz=sc_spacing_hz * num_subcarriers,
         random_seed=int(getattr(phy_config, "observation_seed", getattr(phy_config, "seed", 42))),
-        impairment_config=getattr(phy_config, "impairment_config", None),
+        impairment_config=impairment_config,
+        ebno_db=ebno_db,
         noise_mode=noise_mode,
         thermal_noise_power_mw=thermal_meta["thermal_noise_mw"],
         thermal_noise_config=thermal_meta,
@@ -453,15 +468,12 @@ def _run_nr_pusch_observation_impl(
             "power_clipped_flag": power_result.clipped_flag,
         }
     )
-    nmse_db_full = proc_result["nmse_db_full"]
-    ber_per_link = proc_result["ber_per_link"]
-    bler_per_link = proc_result["bler_per_link"]
     estimation_success = proc_result["estimation_success"]
+    decode_completed = proc_result["decode_completed"]
     total_bit_errors = proc_result["total_bit_errors"]
     total_bits = proc_result["total_bits"]
     total_block_errors = proc_result.get("total_block_errors", 0)
     total_blocks = proc_result.get("total_blocks", 0)
-    num_receiver_failures = proc_result["num_receiver_failures"]
     batching_stats = proc_result["batching_stats"]
     link_metadata = proc_result["link_metadata"]
 
@@ -471,24 +483,29 @@ def _run_nr_pusch_observation_impl(
     if backend.reciprocity_applied:
         cfr_clean_ref = reverse_reciprocity_cfr(cfr_clean_ref)
         cfr_est_full = reverse_reciprocity_cfr(cfr_est_full)
-        nmse_db_full = np.transpose(nmse_db_full, (0, 2, 1))
-        ber_per_link = np.transpose(ber_per_link, (0, 2, 1))
-        bler_per_link = np.transpose(bler_per_link, (0, 2, 1))
         estimation_success = np.transpose(estimation_success, (0, 2, 1))
+        decode_completed = np.transpose(decode_completed, (0, 2, 1))
         link_metadata = _transpose_link_metadata_for_reciprocity(link_metadata)
         link_shape = (num_snap, num_ul_rx, num_ul_tx)
     else:
         link_shape = (num_snap, num_ul_tx, num_ul_rx)
 
     # 8. Aggregate metrics  ───────────────────────────────────────────
-    aggregate_ber = total_bit_errors / max(total_bits, 1)
-    aggregate_bler = float(np.mean(bler_per_link)) if bler_per_link.size > 0 else 0.0
+    aggregate_ber = total_bit_errors / total_bits if total_bits else float("nan")
+    aggregate_bler = total_block_errors / total_blocks if total_blocks else float("nan")
+    valid = estimation_success & decode_completed
+    mask, nmse_db_full, amplitude, phase, correlation = _channel_metrics(
+        cfr_clean_ref, cfr_est_full, valid,
+    )
     impairment_spec = impairment_chain.build_spec(float(snr_db))
 
     observation = ObservationResult(
         cfr_est=cfr_est_full,
-        valid_mask=np.ones(link_shape, dtype=np.bool_),
-        detection_success=np.ones(link_shape, dtype=np.bool_),
+        valid_mask=valid,
+        awgn_enabled=impairment_chain.awgn_enabled,
+        detection_available=False,
+        detection_success=np.zeros(link_shape, dtype=np.bool_),
+        decode_completed=decode_completed,
         estimation_success=estimation_success,
         snr_db=link_metadata["snr_db"],
         rssi_dbm=link_metadata["rssi_dbm"],
@@ -503,14 +520,14 @@ def _run_nr_pusch_observation_impl(
 
     evaluation = EvaluationResult(
         nmse_db=nmse_db_full,
-        nmse_db_total=nmse_db_full.astype(np.float32),
-        amplitude_error_db=np.zeros(link_shape, dtype=np.float32),
-        phase_error_rad=np.zeros(link_shape, dtype=np.float32),
-        correlation=np.ones(link_shape, dtype=np.float32),
-        detection_rate=1.0,
-        estimation_failure_rate=float(
-            num_receiver_failures / max(np.prod(link_shape), 1)
-        ),
+        metric_valid_mask=mask,
+        nmse_total_available=False,
+        nmse_db_total=np.full_like(nmse_db_full, np.nan),
+        amplitude_error_db=amplitude,
+        phase_error_rad=phase,
+        correlation=correlation,
+        detection_rate=None,  # Known timing, no packet detector in the PUSCH chain.
+        estimation_failure_rate=float(np.mean(~estimation_success)),
         ber=float(aggregate_ber),
         bler=float(aggregate_bler),
         num_bit_errors=total_bit_errors,
@@ -606,6 +623,101 @@ def _default_batching_stats(requested_batch_size: int, num_links: int) -> dict[s
     }
 
 
+def _channel_metrics(
+    truth: np.ndarray, estimate: np.ndarray, valid: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """NMSE, RMS gain error, mean absolute wrapped phase error and complex coherence.
+
+    Only score points with a defined phase. A link without common support is
+    unscored. Compute one link at a time to avoid another full channel buffer.
+    """
+    mask = valid.copy()
+    nmse, amplitude, phase, correlation = (
+        np.full(valid.shape, np.nan, dtype=np.float32) for _ in range(4)
+    )
+    for idx in zip(*np.nonzero(valid), strict=True):
+        ref = truth[idx].ravel().astype(np.complex128)
+        est = estimate[idx].ravel().astype(np.complex128)
+        cross = ref.conj() * est
+        active = np.abs(cross) > 0
+        if not np.any(active):
+            mask[idx] = False
+            continue
+        norm_ref, norm_est = np.linalg.norm(ref), np.linalg.norm(est)
+        relative_error = np.linalg.norm(est - ref) / norm_ref
+        nmse[idx] = 20 * np.log10(max(relative_error, 1e-15))
+        amplitude[idx] = 20 * np.log10(norm_est / norm_ref)
+        phase[idx] = np.mean(np.abs(np.angle(cross[active])))
+        correlation[idx] = min(1.0, abs(np.sum(cross)) / (norm_ref * norm_est))
+    return mask, nmse, amplitude, phase, correlation
+
+
+def _decode_pusch(y, noise, rx, perfect_channel, expected_shape):
+    """Condition only the receiver. Keep exported grids, measured noise and LS unchanged."""
+    # Use one receive-grid reference per record and BS. Different links can
+    # span many orders of magnitude, even inside the same SU processing batch.
+    power = y.abs().double().square().mean(dim=(2, 3, 4))
+    if not torch.isfinite(power).all():
+        raise FloatingPointError("non-finite PUSCH receive grid")
+    if torch.any(power == 0):
+        # A valid scene can contain a blocked link with no receive energy.
+        # This is an unavailable TB, even under fail_fast, not a decoder fault.
+        return None, None
+    rms = power.sqrt().to(y.real.dtype)
+    normalized = y / rms[..., None, None, None]
+    # Avoid the singular zero-noise FP32 solve without injecting any noise.
+    no = (noise / power).clamp_min(1e-6).to(y.real.dtype)
+    if perfect_channel is None:
+        bits, crc = rx(normalized, no)
+    else:
+        h = perfect_channel / rms[..., None, None, None, None, None]
+        bits, crc = rx(normalized, no, h)
+    if (
+        bits.shape != expected_shape
+        or crc.shape != expected_shape[:-1]
+        or crc.dtype != torch.bool
+        or not torch.all((bits == 0) | (bits == 1))
+    ):
+        raise ValueError("invalid PUSCH decoder result")
+    return bits, crc
+
+
+def _receive_pusch(
+    y: torch.Tensor,
+    noise: torch.Tensor,
+    *,
+    tx_bits: torch.Tensor,
+    rx: Any,
+    ls_estimator: Any | None,
+    perfect_channel: torch.Tensor | None,
+    failure_policy: str,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Run the export LS and the decoder independently, never substituting truth.
+
+    The decoder uses its own estimator. None identifies a failed stage for this
+    invocation (one SU link, a batched SU group or a joint MU snapshot).
+    """
+    h_hat = None
+    if perfect_channel is None:
+        if ls_estimator is None:
+            raise RuntimeError("LS estimator is required when perfect_csi=False")
+        try:
+            h_hat, _ = ls_estimator(y, noise)
+            if not torch.isfinite(h_hat).all():
+                raise ValueError("non-finite PUSCH channel estimate")
+        except Exception:
+            if failure_policy == "fail_fast":
+                raise
+            h_hat = None
+    try:
+        bits, crc = _decode_pusch(y, noise, rx, perfect_channel, tx_bits.shape)
+    except Exception:
+        if failure_policy == "fail_fast":
+            raise
+        bits, crc = None, None
+    return h_hat, bits, crc
+
+
 def _process_su_mimo_per_link(
     backend: Any,
     tx: Any,
@@ -634,15 +746,12 @@ def _process_su_mimo_per_link(
         num_ofdm_symbols=num_ofdm_symbols,
         num_subcarriers=backend.num_subcarriers,
     )
-    nmse_db_full = np.zeros((num_snap, num_ul_tx, num_ul_rx), dtype=np.float32)
-    ber_per_link = np.zeros((num_snap, num_ul_tx, num_ul_rx), dtype=np.float32)
-    bler_per_link = np.zeros((num_snap, num_ul_tx, num_ul_rx), dtype=np.float32)
-    estimation_success = np.ones((num_snap, num_ul_tx, num_ul_rx), dtype=np.bool_)
+    estimation_success = np.zeros((num_snap, num_ul_tx, num_ul_rx), dtype=np.bool_)
+    decode_completed = np.zeros_like(estimation_success)
     total_bit_errors = 0
     total_bits = 0
     total_block_errors = 0
     total_blocks = 0
-    num_receiver_failures = 0
     link_metadata = _empty_link_metadata(num_snap, num_ul_tx, num_ul_rx)
 
     for snap_idx in range(num_snap):
@@ -688,37 +797,24 @@ def _process_su_mimo_per_link(
                     ul_rx_idx,
                     link_result["link_metadata"],
                 )
-                nmse_db_full[
-                    snap_idx, ul_tx_idx, ul_rx_idx
-                ] = link_result["nmse_db"]
-                ber_per_link[
-                    snap_idx, ul_tx_idx, ul_rx_idx
-                ] = link_result["ber"]
-                bler_per_link[
-                    snap_idx, ul_tx_idx, ul_rx_idx
-                ] = link_result["bler"]
                 estimation_success[
                     snap_idx, ul_tx_idx, ul_rx_idx
                 ] = link_result["estimation_success"]
+                decode_completed[snap_idx, ul_tx_idx, ul_rx_idx] = link_result["decode_completed"]
                 total_bit_errors += link_result["num_bit_errors"]
                 total_bits += link_result["num_bits"]
                 total_block_errors += link_result.get("num_block_errors", 0)
                 total_blocks += link_result.get("num_blocks", 0)
-                if link_result.get("receiver_failed", False):
-                    num_receiver_failures += 1
 
     return {
         "cfr_est_full": cfr_est_full,
         "waveform_grids": waveform_grids,
-        "nmse_db_full": nmse_db_full,
-        "ber_per_link": ber_per_link,
-        "bler_per_link": bler_per_link,
         "estimation_success": estimation_success,
+        "decode_completed": decode_completed,
         "total_bit_errors": total_bit_errors,
         "total_bits": total_bits,
         "total_block_errors": total_block_errors,
         "total_blocks": total_blocks,
-        "num_receiver_failures": num_receiver_failures,
         "link_metadata": link_metadata,
         "batching_stats": _default_batching_stats(
             requested_batch_size=1,
@@ -756,15 +852,12 @@ def _process_su_mimo_batched(
         num_ofdm_symbols=num_ofdm_symbols,
         num_subcarriers=backend.num_subcarriers,
     )
-    nmse_db_full = np.zeros((num_snap, num_ul_tx, num_ul_rx), dtype=np.float32)
-    ber_per_link = np.zeros((num_snap, num_ul_tx, num_ul_rx), dtype=np.float32)
-    bler_per_link = np.zeros((num_snap, num_ul_tx, num_ul_rx), dtype=np.float32)
-    estimation_success = np.ones((num_snap, num_ul_tx, num_ul_rx), dtype=np.bool_)
+    estimation_success = np.zeros((num_snap, num_ul_tx, num_ul_rx), dtype=np.bool_)
+    decode_completed = np.zeros_like(estimation_success)
     total_bit_errors = 0
     total_bits = 0
     total_block_errors = 0
     total_blocks = 0
-    num_receiver_failures = 0
     link_metadata = _empty_link_metadata(num_snap, num_ul_tx, num_ul_rx)
 
     link_indices = [
@@ -840,6 +933,8 @@ def _process_su_mimo_batched(
             )
             return results
         except Exception:
+            if receiver_failure_policy == "fail_fast":
+                raise
             stats["num_batch_fallbacks"] += 1
             stats["num_failed_batch_attempts"] += 1
             mid = max(1, len(group) // 2)
@@ -877,31 +972,24 @@ def _process_su_mimo_batched(
                 ul_rx_idx,
                 link_result["link_metadata"],
             )
-            nmse_db_full[snap_idx, ul_tx_idx, ul_rx_idx] = link_result["nmse_db"]
-            ber_per_link[snap_idx, ul_tx_idx, ul_rx_idx] = link_result["ber"]
-            bler_per_link[snap_idx, ul_tx_idx, ul_rx_idx] = link_result["bler"]
             estimation_success[snap_idx, ul_tx_idx, ul_rx_idx] = link_result[
                 "estimation_success"
             ]
+            decode_completed[snap_idx, ul_tx_idx, ul_rx_idx] = link_result["decode_completed"]
             total_bit_errors += link_result["num_bit_errors"]
             total_bits += link_result["num_bits"]
             total_block_errors += link_result.get("num_block_errors", 0)
             total_blocks += link_result.get("num_blocks", 0)
-            if link_result.get("receiver_failed", False):
-                num_receiver_failures += 1
 
     return {
         "cfr_est_full": cfr_est_full,
         "waveform_grids": waveform_grids,
-        "nmse_db_full": nmse_db_full,
-        "ber_per_link": ber_per_link,
-        "bler_per_link": bler_per_link,
         "estimation_success": estimation_success,
+        "decode_completed": decode_completed,
         "total_bit_errors": total_bit_errors,
         "total_bits": total_bits,
         "total_block_errors": total_block_errors,
         "total_blocks": total_blocks,
-        "num_receiver_failures": num_receiver_failures,
         "link_metadata": link_metadata,
         "batching_stats": stats,
     }
@@ -941,50 +1029,17 @@ def _process_pusch_link_batch(
     receiver_no = _receiver_no_from_chain(impairment_result, y)
     h_perfect = _scale_su_channel_h(channel_result.h, tx_power_scales)
 
-    receiver_failed = np.zeros(batch_size, dtype=np.bool_)
-    tb_crc_ok = None
+    h_hat, rx_bits, tb_crc_ok = _receive_pusch(
+        y, receiver_no, tx_bits=tx_bits, rx=rx, ls_estimator=ls_estimator,
+        perfect_channel=h_perfect if perfect_csi else None,
+        failure_policy=receiver_failure_policy,
+    )
+    estimated = perfect_csi or h_hat is not None
     if perfect_csi:
-        try:
-            rx_bits, tb_crc_status = rx(y, receiver_no, h_perfect.clone())
-        except Exception:
-            if receiver_failure_policy == "fail_fast":
-                raise
-            rx_bits = torch.zeros_like(tx_bits)
-            tb_crc_status = torch.zeros(
-                (batch_size,), dtype=torch.bool, device=tx_bits.device,
-            )
-            receiver_failed[:] = True
-        tb_crc_ok = tb_crc_status
-        cfr_est_batch = np.stack(
-            [
-                backend.cfr[snap_idx, ul_tx_idx, ul_rx_idx, ...]
-                for snap_idx, ul_tx_idx, ul_rx_idx in link_indices
-            ],
-            axis=0,
-        ).astype(np.complex64, copy=False)
+        cfr_est_batch = np.stack([backend.cfr[idx] for idx in link_indices])
+    elif h_hat is None:
+        cfr_est_batch = np.zeros((batch_size, *backend.cfr.shape[3:]), dtype=np.complex64)
     else:
-        if ls_estimator is None:
-            raise RuntimeError("LS estimator is required when perfect_csi=False")
-        try:
-            h_hat, _err_var = ls_estimator(y, receiver_no)
-        except Exception:
-            if receiver_failure_policy == "fail_fast":
-                raise
-            h_hat = h_perfect
-            receiver_failed[:] = True
-
-        try:
-            rx_bits, tb_crc_status = rx(y, receiver_no)
-        except Exception:
-            if receiver_failure_policy == "fail_fast":
-                raise
-            rx_bits = torch.zeros_like(tx_bits)
-            tb_crc_status = torch.zeros(
-                (batch_size,), dtype=torch.bool, device=tx_bits.device,
-            )
-            receiver_failed[:] = True
-        tb_crc_ok = tb_crc_status
-
         _num_tx_ant = backend.cfr.shape[4]
         h_hat_dim4 = h_hat.shape[4]
         if h_hat_dim4 != _num_tx_ant:
@@ -999,11 +1054,11 @@ def _process_pusch_link_batch(
         )
 
     tx_bits_np = _to_numpy(tx_bits)
-    rx_bits_np = _to_numpy(rx_bits)
+    rx_bits_np = _to_numpy(rx_bits) if rx_bits is not None else None
     tb_crc_np = None if tb_crc_ok is None else _to_numpy(tb_crc_ok).astype(np.bool_)
 
     results: list[dict[str, Any]] = []
-    for batch_idx, (snap_idx, ul_tx_idx, ul_rx_idx) in enumerate(link_indices):
+    for batch_idx in range(batch_size):
         tx_grid_slice, rx_grid_slice, noise_variance = _extract_waveform_link_slices(
             tx_signal=tx_signal,
             y=y,
@@ -1023,18 +1078,32 @@ def _process_pusch_link_batch(
         link_metadata = _extract_batch_item_metadata(impairment_result, batch_idx)
         cfr_est_slice = cfr_est_batch[batch_idx]
 
-        bit_errors = int(np.sum(rx_bits_np[batch_idx] != tx_bits_np[batch_idx]))
-        num_bits = int(np.asarray(tx_bits_np[batch_idx]).size)
-        ber = bit_errors / max(num_bits, 1)
-        num_blocks, num_block_errors, bler = _tb_crc_metrics_for_batch_item(
-            tb_crc_np, batch_idx, bit_errors,
-        )
-
-        truth_slice = backend.cfr[snap_idx, ul_tx_idx, ul_rx_idx, ...]
-        error = cfr_est_slice - truth_slice
-        signal_power = np.mean(np.abs(truth_slice) ** 2)
-        noise_power_est = np.mean(np.abs(error) ** 2)
-        nmse_val = noise_power_est / max(signal_power, 1e-30)
+        bit_errors = num_bits = num_blocks = num_block_errors = 0
+        decoded = rx_bits_np is not None
+        if decoded:
+            bits, crc = rx_bits_np[batch_idx], tb_crc_np[batch_idx]
+        elif batch_size > 1:
+            # A single empty record or erased stream can fail the whole LLR
+            # guard. Reuse the exact waveform, never redraw bits or noise.
+            row = slice(batch_idx, batch_idx + 1)
+            try:
+                bits_one, crc_one = _decode_pusch(
+                    y[row], receiver_no[row] if receiver_no.ndim else receiver_no, rx,
+                    h_perfect[row] if perfect_csi else None, tx_bits[row].shape,
+                )
+            except Exception:
+                if receiver_failure_policy == "fail_fast":
+                    raise
+            else:
+                if bits_one is not None:
+                    bits, crc = _to_numpy(bits_one)[0], _to_numpy(crc_one)[0]
+                    decoded = True
+        if estimated and decoded:
+            bit_errors = int(np.sum(bits != tx_bits_np[batch_idx]))
+            num_bits = int(tx_bits_np[batch_idx].size)
+            crc = np.asarray(crc)
+            num_blocks = int(crc.size)
+            num_block_errors = int(np.sum(~crc))
 
         results.append({
             "cfr_est_slice": cfr_est_slice,
@@ -1043,15 +1112,12 @@ def _process_pusch_link_batch(
             "rx_grid_slice": rx_grid_slice,
             "noise_variance": noise_variance,
             "link_metadata": link_metadata,
-            "nmse_db": float(10.0 * np.log10(max(nmse_val, 1e-30))),
-            "ber": ber,
-            "bler": bler,
-            "estimation_success": not bool(receiver_failed[batch_idx]),
+            "estimation_success": estimated,
+            "decode_completed": decoded,
             "num_bit_errors": bit_errors,
             "num_bits": num_bits,
             "num_block_errors": num_block_errors,
             "num_blocks": num_blocks,
-            "receiver_failed": bool(receiver_failed[batch_idx]),
         })
     return results
 
@@ -1116,19 +1182,6 @@ def _descale_mu_cfr(cfr: np.ndarray, scales: np.ndarray) -> np.ndarray:
     ).astype(np.complex64, copy=False)
 
 
-def _tb_crc_metrics_for_batch_item(
-    tb_crc_np: np.ndarray | None,
-    batch_idx: int,
-    bit_errors: int,
-) -> tuple[int, int, float]:
-    if tb_crc_np is None:
-        return 1, 0, 1.0 if bit_errors > 0 else 0.0
-    crc_item = np.asarray(tb_crc_np[batch_idx])
-    num_blocks = int(crc_item.size)
-    num_block_errors = int(np.sum(~crc_item))
-    return num_blocks, num_block_errors, num_block_errors / max(num_blocks, 1)
-
-
 # ── MU-MIMO per-snapshot processing ────────────────────────────────────
 
 
@@ -1169,15 +1222,12 @@ def _process_mu_mimo(
         num_ofdm_symbols=num_ofdm_symbols,
         num_subcarriers=backend.num_subcarriers,
     )
-    nmse_db_full = np.zeros((num_snap, num_ul_tx, num_ul_rx), dtype=np.float32)
-    ber_per_link = np.zeros((num_snap, num_ul_tx, num_ul_rx), dtype=np.float32)
-    bler_per_link = np.zeros((num_snap, num_ul_tx, num_ul_rx), dtype=np.float32)
-    estimation_success = np.ones((num_snap, num_ul_tx, num_ul_rx), dtype=np.bool_)
+    estimation_success = np.zeros((num_snap, num_ul_tx, num_ul_rx), dtype=np.bool_)
+    decode_completed = np.zeros_like(estimation_success)
     total_bit_errors = 0
     total_bits = 0
     total_block_errors = 0
     total_blocks = 0
-    num_receiver_failures = 0
     link_metadata = _empty_link_metadata(num_snap, num_ul_tx, num_ul_rx)
 
     # Wrap CFR in PUSCHMIMOChannel for cfr_to_full_mimo_h
@@ -1258,38 +1308,16 @@ def _process_mu_mimo(
                     _extract_mu_link_metadata(impairment_result, ul_rx_idx),
                 )
 
-        # 4. Run PUSCHReceiver
-        receiver_failed = False
-        tb_crc_ok = None
-        try:
-            if perfect_csi:
-                rx_bits, tb_crc_status = rx(y, receiver_no, h_full.clone())
-            else:
-                rx_bits, tb_crc_status = rx(y, receiver_no)
-            tb_crc_ok = tb_crc_status
-        except Exception:
-            rx_bits = torch.zeros_like(tx_bits)
-            receiver_failed = True
-            if receiver_failure_policy == "fail_fast":
-                raise
-
-        # 5. Extract cfr_est per link
+        h_hat, rx_bits, tb_crc_ok = _receive_pusch(
+            y, receiver_no, tx_bits=tx_bits, rx=rx, ls_estimator=ls_estimator,
+            perfect_channel=h_full if perfect_csi else None,
+            failure_policy=receiver_failure_policy,
+        )
+        estimation_success[snap_idx] = perfect_csi or h_hat is not None
+        decode_completed[snap_idx] = rx_bits is not None
         if perfect_csi:
-            cfr_est_full[snap_idx, ...] = cfr_clean_ref[
-                snap_idx, ...
-            ].astype(np.complex64, copy=False)
-        else:
-            # Estimated CSI: extract per-link from estimator output
-            if ls_estimator is None:
-                raise RuntimeError("LS estimator is required when perfect_csi=False")
-            try:
-                h_hat, _err_var = ls_estimator(y, receiver_no)
-            except Exception:
-                receiver_failed = True
-                h_hat = h_full
-                if receiver_failure_policy == "fail_fast":
-                    raise
-
+            cfr_est_full[snap_idx] = cfr_clean_ref[snap_idx]
+        elif h_hat is not None:
             h_hat_np = h_hat[0, :, :, :, :, 0, :].cpu().numpy()
             # h_hat: [1, num_ul_rx, num_ul_rx_ant, num_ul_tx, num_streams, sym, sub]
             # Permute to [num_ul_tx, num_ul_rx, num_ul_rx_ant, num_streams, subcarrier]
@@ -1304,74 +1332,24 @@ def _process_mu_mimo(
                     "MU-MIMO estimated CSI requires num_layers == num_antenna_ports"
                 )
 
-        # 6. Compute per-link metrics
-        rx_bits_np = rx_bits.cpu().numpy()  # [batch, num_tx, bits]
-        tx_bits_np = tx_bits.cpu().numpy()  # [batch, num_tx, bits]
-
-        # TB CRC: real BLER from CRC status
-        if tb_crc_ok is not None:
-            num_blocks = int(tb_crc_ok.numel())
-            num_block_errs = int(torch.sum(~tb_crc_ok).item())
-            joint_bler = num_block_errs / max(num_blocks, 1)
-        else:
-            num_blocks = 1
-            num_block_errs = 0
-            joint_bler = 1.0 if int(np.sum(rx_bits_np != tx_bits_np)) > 0 else 0.0
-
-        total_block_errors += num_block_errs
-        total_blocks += num_blocks
-
-        # Per-UE bit errors: tx_bits/rx_bits has shape [batch, num_tx, bits].
-        # num_tx corresponds to UL transmitters (UEs).
-        # Accumulate ONCE per UE (not per-link).
-        joint_bit_errs = int(np.sum(rx_bits_np != tx_bits_np))
-        joint_num_bits = int(tx_bits_np.size)
-        total_bit_errors += joint_bit_errs
-        total_bits += joint_num_bits
-        joint_ber = joint_bit_errs / max(joint_num_bits, 1)
-
-        for ul_tx_idx in range(num_ul_tx):
-            for ul_rx_idx in range(num_ul_rx):
-                # Per-link BER is joint diagnostic (not per-link independent)
-                ber_per_link[snap_idx, ul_tx_idx, ul_rx_idx] = joint_ber
-                bler_per_link[snap_idx, ul_tx_idx, ul_rx_idx] = joint_bler
-
-                truth_slice = cfr_clean_ref[
-                    snap_idx, ul_tx_idx, ul_rx_idx, ...
-                ]
-                est_slice = cfr_est_full[
-                    snap_idx, ul_tx_idx, ul_rx_idx, ...
-                ]
-                # Ensure est_slice matches truth_slice in tx_ant dim
-                if est_slice.shape[1] != truth_slice.shape[1]:
-                    est_slice_padded = np.zeros(truth_slice.shape, dtype=np.complex64)
-                    est_slice_padded[:, :est_slice.shape[1], :] = est_slice
-                    est_slice = est_slice_padded
-                error = est_slice - truth_slice
-                signal_power = np.mean(np.abs(truth_slice) ** 2)
-                noise_power_est = np.mean(np.abs(error) ** 2)
-                nmse_val = noise_power_est / max(signal_power, 1e-30)
-                nmse_db_full[snap_idx, ul_tx_idx, ul_rx_idx] = float(
-                    10.0 * np.log10(max(nmse_val, 1e-30))
-                )
-                estimation_success[snap_idx, ul_tx_idx, ul_rx_idx] = (
-                    not receiver_failed
-                )
-                if receiver_failed:
-                    num_receiver_failures += 1
+        # The UE group shares a single decoder invocation. Never count
+        # fabricated bits or CRC outcomes when either stage failed.
+        if rx_bits is None or not estimation_success[snap_idx].all():
+            continue
+        total_block_errors += int(torch.sum(~tb_crc_ok).item())
+        total_blocks += int(tb_crc_ok.numel())
+        total_bit_errors += int(torch.sum(torch.ne(rx_bits, tx_bits)).item())
+        total_bits += int(tx_bits.numel())
 
     return {
         "cfr_est_full": cfr_est_full,
         "waveform_grids": waveform_grids,
-        "nmse_db_full": nmse_db_full,
-        "ber_per_link": ber_per_link,
-        "bler_per_link": bler_per_link,
         "estimation_success": estimation_success,
+        "decode_completed": decode_completed,
         "total_bit_errors": total_bit_errors,
         "total_bits": total_bits,
         "total_block_errors": total_block_errors,
         "total_blocks": total_blocks,
-        "num_receiver_failures": num_receiver_failures,
         "link_metadata": link_metadata,
         "batching_stats": _default_batching_stats(
             requested_batch_size=1,
@@ -1448,92 +1426,33 @@ def _process_one_pusch_link(
     # y: [batch, num_rx, num_rx_ant, num_ofdm_symbols, fft_size]
     # h_perfect: [batch, num_rx, num_rx_ant, num_tx, num_tx_ant, ...]
 
-    # 3. Run PUSCHReceiver and get cfr_est
-    receiver_failed = False
-    cfr_est_slice: np.ndarray | None = None
-
-    tb_crc_ok = None  # CRC status per transport block
-
+    h_hat, rx_bits, tb_crc_ok = _receive_pusch(
+        y, receiver_no, tx_bits=tx_bits, rx=rx, ls_estimator=ls_estimator,
+        perfect_channel=h_perfect if perfect_csi else None,
+        failure_policy=receiver_failure_policy,
+    )
+    estimated = perfect_csi or h_hat is not None
+    decoded = rx_bits is not None
     if perfect_csi:
-        try:
-            rx_bits, tb_crc_status = rx(y, receiver_no, h_perfect.clone())
-        except Exception:
-            rx_bits = torch.zeros_like(tx_bits)
-            tb_crc_status = torch.zeros(tx_bits.shape[0], dtype=torch.bool)
-            receiver_failed = True
-            if receiver_failure_policy == "fail_fast":
-                raise
-        tb_crc_ok = tb_crc_status
-        # For perfect CSI, cfr_est = physical MIMO channel
-        cfr_est_slice = backend.cfr[
-            snap_idx, ul_tx_idx, ul_rx_idx, ...
-        ].astype(np.complex64, copy=False)
+        cfr_est_slice = backend.cfr[snap_idx, ul_tx_idx, ul_rx_idx]
+    elif h_hat is None:
+        cfr_est_slice = np.zeros(backend.cfr.shape[3:], dtype=np.complex64)
     else:
-        # Estimated CSI: let PUSCHReceiver use its internal estimator.
-        # We run a separate PUSCHLSChannelEstimator to get h_hat for cfr_est.
-        if ls_estimator is None:
-            raise RuntimeError("LS estimator is required when perfect_csi=False")
-        try:
-            h_hat, _err_var = ls_estimator(y, receiver_no)
-            # h_hat: [batch, num_rx, num_rx_ant, num_tx, num_streams_per_tx, ...]
-        except Exception:
-            receiver_failed = True
-            h_hat = h_perfect
-            if receiver_failure_policy == "fail_fast":
-                raise
-
-        try:
-            rx_bits, tb_crc_status = rx(y, receiver_no)
-        except Exception:
-            rx_bits = torch.zeros_like(tx_bits)
-            tb_crc_status = torch.zeros(tx_bits.shape[0], dtype=torch.bool)
-            receiver_failed = True
-            if receiver_failure_policy == "fail_fast":
-                raise
-        tb_crc_ok = tb_crc_status
-
-        # h_hat has num_streams_per_tx in dim 4 (not num_tx_ant).
-        # When num_layers != num_antenna_ports the estimator returns an
-        # effective (stream-level) channel that cannot be written into
-        # /observation/cfr_est without the precoding matrix.
-        _num_tx_ant = backend.cfr.shape[4]
-        h_hat_dim4 = h_hat.shape[4]
-        if h_hat_dim4 == _num_tx_ant:
-            cfr_est_slice = pusch_h_to_cfr_est(h_hat) / np.complex64(
-                max(float(tx_power_scale), 1.0e-12)
-            )
-        else:
+        if h_hat.shape[4] != backend.cfr.shape[4]:
             raise NotImplementedError(
                 "Estimated CSI physical antenna-pair CFR requires "
-                f"num_layers == num_antenna_ports ({h_hat_dim4} != {_num_tx_ant}). "
-                "Effective-channel export is not yet supported."
+                "num_layers == num_antenna_ports. Effective-channel export is not yet supported."
             )
+        cfr_est_slice = pusch_h_to_cfr_est(h_hat) / np.complex64(
+            max(float(tx_power_scale), 1.0e-12)
+        )
 
-    if cfr_est_slice is None:
-        cfr_est_slice = pusch_h_to_cfr_est(h_perfect)
-
-    # 5. Compute BER/BLER with TB CRC semantics
-    num_bit_errors = int(torch.sum(torch.ne(rx_bits, tx_bits)).item())
-    num_total_bits = int(tx_bits.shape[-1])
-    ber = num_bit_errors / max(num_total_bits, 1)
-
-    # Real BLER from TB CRC status
-    if tb_crc_ok is not None:
+    num_bit_errors = num_total_bits = num_blocks = num_block_errors = 0
+    if estimated and decoded:
+        num_bit_errors = int(torch.sum(torch.ne(rx_bits, tx_bits)).item())
+        num_total_bits = int(tx_bits.numel())
         num_blocks = int(tb_crc_ok.numel())
         num_block_errors = int(torch.sum(~tb_crc_ok).item())
-        bler = num_block_errors / max(num_blocks, 1)
-    else:
-        num_blocks = 1
-        num_block_errors = 0
-        bler = 1.0 if num_bit_errors > 0 else 0.0
-
-    # 6. Compute per-link NMSE
-    truth_slice = backend.cfr[snap_idx, ul_tx_idx, ul_rx_idx, ...]
-    error = cfr_est_slice - truth_slice
-    signal_power = np.mean(np.abs(truth_slice) ** 2)
-    noise_power_est = np.mean(np.abs(error) ** 2)
-    nmse_val = noise_power_est / max(signal_power, 1e-30)
-    nmse_db = float(10.0 * np.log10(max(nmse_val, 1e-30)))
 
     return {
         "cfr_est_slice": cfr_est_slice,
@@ -1542,15 +1461,12 @@ def _process_one_pusch_link(
         "rx_grid_slice": rx_grid_slice,
         "noise_variance": noise_variance,
         "link_metadata": link_metadata,
-        "nmse_db": nmse_db,
-        "ber": ber,
-        "bler": bler,
-        "estimation_success": not receiver_failed,
+        "estimation_success": estimated,
+        "decode_completed": decoded,
         "num_bit_errors": num_bit_errors,
         "num_bits": num_total_bits,
         "num_block_errors": num_block_errors,
         "num_blocks": num_blocks,
-        "receiver_failed": receiver_failed,
     }
 
 

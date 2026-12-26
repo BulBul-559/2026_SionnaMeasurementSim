@@ -12,6 +12,8 @@ from typing import Any
 
 import numpy as np
 
+from sionna_measurement_sim.phy.nr_srs_short import short_base, short_period, short_shifts
+
 
 @dataclass(frozen=True)
 class NRSRSHoppingConfig:
@@ -168,8 +170,23 @@ def validate_srs_resource_config(
             "SRS is not scheduled for the configured slot_number; current pipeline "
             "supports a single scheduled slot only"
         )
-    if config.sequence_type not in ("zc_like", "nr_zc"):
-        raise ValueError("SRS sequence_type must be zc_like/nr_zc")
+    if config.sequence_type not in ("zc_like", "nr_zc", "nr_short"):
+        raise ValueError("SRS sequence_type must be zc_like/nr_zc/nr_short")
+    if config.sequence_type == "nr_short":
+        if not 0 <= config.sequence_id <= 65535:
+            raise ValueError("nr_short sequence_id must be in [0, 65535]")
+        if config.group_hopping != "disabled" or config.sequence_hopping != "disabled":
+            raise ValueError("nr_short does not implement group or sequence hopping")
+        if (
+            config.ports.mapping != "one_to_one"
+            or config.cyclic_shift_multiplexing != "cyclic_shift"
+        ):
+            raise ValueError("nr_short requires fixed ports and cyclic shift multiplexing")
+        if config.slot_length_symbols != 14 or config.num_srs_symbols not in (1, 2, 4):
+            raise ValueError("nr_short requires 1, 2 or 4 symbols in a 14-symbol slot")
+        short_shifts(
+            config.comb_size, _resolve_num_ports(config, tx_ant), config.cyclic_shift_indices
+        )
     if config.group_hopping not in ("disabled", "enabled"):
         raise ValueError("SRS group_hopping must be disabled/enabled")
     if config.sequence_hopping not in ("disabled", "enabled"):
@@ -239,6 +256,14 @@ def build_srs_resource(
         num_subcarriers=num_subcarriers,
         default_num_prb=default_num_prb,
     )
+    if config.cyclic_shift_multiplexing == "time":
+        # Despread each tone over the full symbol code. Partial codes leak
+        # other ports, even on a noiseless flat channel. A lone fixed port
+        # needs no separation, and an enabled but stationary plan is harmless.
+        moving = np.any(prb_start != prb_start[0]) or np.any(prb_count != prb_count[0])
+        switching = np.any(port_tx_ant_map != port_tx_ant_map[:, :1])
+        if switching or (num_srs_ports > 1 and moving):
+            raise ValueError("time codes require fixed antenna and frequency assignments")
     re_symbols, re_subcarriers, resource_mask = _build_flat_resource_indices(
         config,
         srs_symbols=srs_symbols,
@@ -249,7 +274,11 @@ def build_srs_resource(
     if re_subcarriers.size == 0:
         raise ValueError("SRS resource mapping produced no resource elements")
 
-    cyclic_shifts = _resolve_cyclic_shifts(config, num_srs_ports)
+    cyclic_shifts = _resolve_cyclic_shifts(
+        config,
+        port_tx_ant_map,
+        np.count_nonzero(resource_mask[srs_symbols], axis=1),
+    )
     groups, sequences, roots = _build_sequence_metadata(config, srs_symbols, prb_count)
     pilot_symbols = _build_pilot_symbols(
         config,
@@ -297,31 +326,43 @@ def _resolve_port_tx_ant_map(
     num_srs_symbols: int,
 ) -> np.ndarray:
     ports = config.ports
-    if ports.mapping == "one_to_one":
-        if num_srs_ports > num_tx_ant:
-            raise ValueError("SRS one_to_one ports require num_srs_ports <= num_tx_ant")
-        mapping = np.broadcast_to(
+    if num_srs_ports < 1:
+        raise ValueError("SRS needs at least one port")
+    if ports.mapping == "one_to_one" and num_srs_ports > num_tx_ant:
+        raise ValueError("SRS one_to_one ports require num_srs_ports <= num_tx_ant")
+    if ports.port_tx_ant_map is None:
+        if ports.mapping == "antenna_switching":
+            raise ValueError("SRS antenna_switching requires ports.port_tx_ant_map")
+        return np.broadcast_to(
             np.arange(num_srs_ports, dtype=np.int32)[:, np.newaxis],
             (num_srs_ports, num_srs_symbols),
         ).copy()
-    else:
-        if ports.port_tx_ant_map is None:
-            raise ValueError("SRS antenna_switching requires ports.port_tx_ant_map")
-        mapping = np.asarray(ports.port_tx_ant_map, dtype=np.int32)
-        if mapping.shape != (num_srs_ports, num_srs_symbols):
+
+    mapping = np.asarray(ports.port_tx_ant_map)
+    if mapping.shape != (num_srs_ports, num_srs_symbols):
+        raise ValueError(
+            "SRS ports.port_tx_ant_map must have shape "
+            f"[num_srs_ports,num_srs_symbols]={num_srs_ports,num_srs_symbols}"
+        )
+    if mapping.dtype.kind not in "iu" or np.any(mapping < -1):
+        raise ValueError("SRS port_tx_ant_map values must be integers >= -1")
+    if np.any(mapping >= num_tx_ant):
+        raise ValueError("SRS ports.port_tx_ant_map references missing TX antenna")
+    if ports.mapping == "one_to_one":
+        if np.any(mapping < 0) or np.any(mapping != mapping[:, :1]):
             raise ValueError(
-                "SRS ports.port_tx_ant_map must have shape "
-                f"[num_srs_ports,num_srs_symbols]={num_srs_ports,num_srs_symbols}"
+                "SRS one_to_one requires a fixed antenna per port; "
+                "use antenna_switching for idle or changing ports"
             )
-        if np.any(mapping >= num_tx_ant):
-            raise ValueError("SRS ports.port_tx_ant_map references missing TX antenna")
-        covered = set(int(v) for v in mapping.ravel() if int(v) >= 0)
-        expected = set(range(num_tx_ant))
-        if not expected.issubset(covered):
-            raise ValueError("SRS antenna_switching must sound every TX antenna at least once")
-    if np.any(mapping < -1):
-        raise ValueError("SRS port_tx_ant_map values must be >= -1")
-    return mapping
+    elif np.unique(mapping[mapping >= 0]).size != num_tx_ant:
+        raise ValueError("SRS antenna_switching must sound every TX antenna at least once")
+    for idx, column in enumerate(mapping.T):
+        active = column[column >= 0]
+        if not active.size:
+            raise ValueError(f"SRS symbol {config.start_symbol + idx} needs an active port")
+        if np.unique(active).size != active.size:
+            raise ValueError("each active port needs a distinct antenna in a sounding symbol")
+    return mapping.astype(np.int32)
 
 
 def _build_symbol_prbs(
@@ -393,6 +434,14 @@ def _build_sequence_metadata(
     srs_symbols: np.ndarray,
     prb_count_per_symbol: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if config.sequence_type == "nr_short":
+        # TS 38.211 §6.4.1.4.2, groupOrSequenceHopping = neither.
+        # These phase-table sequences have no Zadoff-Chu root.
+        return (
+            np.full(srs_symbols.shape, config.sequence_id % 30, dtype=np.int32),
+            np.zeros(srs_symbols.shape, dtype=np.int32),
+            np.full(srs_symbols.shape, -1, dtype=np.int32),
+        )
     groups = np.zeros(srs_symbols.shape, dtype=np.int32)
     sequences = np.zeros(srs_symbols.shape, dtype=np.int32)
     roots = np.zeros(srs_symbols.shape, dtype=np.int32)
@@ -455,9 +504,13 @@ def _build_pilot_symbols(
         for port in range(num_ports):
             if int(port_tx_ant_map[port, local_symbol]) < 0:
                 continue
-            cyclic_phase = np.exp(
-                1j * 2.0 * np.pi * np.float32(cyclic_shifts[port]) * n / np.float32(12.0)
-            ).astype(np.complex64)
+            if config.sequence_type == "nr_short":
+                alpha = 2 * np.pi * cyclic_shifts[port] / short_period(config.comb_size)
+                cyclic_phase = np.exp(1j * alpha * n.astype(np.float64))
+            else:
+                cyclic_phase = np.exp(
+                    1j * 2.0 * np.pi * np.float32(cyclic_shifts[port]) * n / np.float32(12.0)
+                ).astype(np.complex64)
             if config.cyclic_shift_multiplexing == "time":
                 time_code = np.complex64(np.exp(
                     1j
@@ -482,6 +535,8 @@ def _build_base_sequence(
     sequence: int,
     length: int,
 ) -> np.ndarray:
+    if config.sequence_type == "nr_short":
+        return short_base(length, group)
     length_f = np.float32(max(int(length), 1))
     root_f = np.float32(max(int(root), 1))
     if config.sequence_type == "zc_like":
@@ -492,7 +547,14 @@ def _build_base_sequence(
     return np.exp(1j * phase).astype(np.complex64)
 
 
-def _resolve_cyclic_shifts(config: NRSRSResourceConfig, num_ports: int) -> np.ndarray:
+def _resolve_cyclic_shifts(
+    config: NRSRSResourceConfig, port_tx_ant_map: np.ndarray, re_counts: np.ndarray
+) -> np.ndarray:
+    num_ports = port_tx_ant_map.shape[0]
+    if config.sequence_type == "nr_short":
+        if np.any(re_counts * config.comb_size != 48):
+            raise ValueError("nr_short requires exactly 4 PRB per sounding symbol")
+        return short_shifts(config.comb_size, num_ports, config.cyclic_shift_indices)
     if config.cyclic_shift_indices is None:
         if config.cyclic_shift_multiplexing == "cyclic_shift":
             values = tuple(int(round(port * 12 / num_ports)) % 12 for port in range(num_ports))
@@ -504,7 +566,30 @@ def _resolve_cyclic_shifts(config: NRSRSResourceConfig, num_ports: int) -> np.nd
         raise ValueError("SRS cyclic_shift_indices must be in [0, 11]")
     if config.cyclic_shift_multiplexing == "cyclic_shift" and len(set(values)) != len(values):
         raise ValueError("SRS cyclic_shift multiplexing requires unique cyclic shifts")
-    return np.asarray(values, dtype=np.int32)
+    shifts = np.asarray(values, dtype=np.int32)
+    if config.cyclic_shift_multiplexing == "time":
+        return shifts
+
+    # Despreading leaves exp(2j*pi*n*delta/12). Its M-point IFFT must be
+    # an integer-bin shift on each symbol where both ports are sounding.
+    active = port_tx_ant_map >= 0
+    for idx, count in enumerate(re_counts):
+        used = shifts[active[:, idx]]
+        if np.all((used - used[0]) * count % 12 == 0):
+            continue
+        if config.cyclic_shift_indices is None:
+            # Keep existing defaults when possible. Otherwise the common
+            # lattice works for every co-sounded symbol, including hopping.
+            slots = gcd(12, *re_counts[active.sum(axis=0) > 1])
+            if slots >= num_ports:
+                return (np.arange(num_ports, dtype=np.int32) * slots // num_ports) * (12 // slots)
+        raise ValueError(
+            f"SRS cyclic_shift_indices {used.tolist()} are not orthogonal on "
+            f"symbol {config.start_symbol + idx} with {count} REs: "
+            "RE count times each active shift difference must be divisible by 12; "
+            "adjust shifts, allocation or multiplexing"
+        )
+    return shifts
 
 
 def _coprime_root(seed: int, length: int) -> int:

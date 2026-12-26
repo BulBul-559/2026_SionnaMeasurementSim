@@ -28,6 +28,7 @@ from sionna_measurement_sim.domain.constants import (
     RT_LABELS_CONTRACT_NAME,
 )
 from sionna_measurement_sim.domain.output_plan import FULL_OUTPUT_PRODUCTS
+from sionna_measurement_sim.io.h5_access import open_h5_read
 
 
 class SchemaValidationError(ValueError):
@@ -425,7 +426,7 @@ BUNDLE_REQUIRED_DATASETS = (
 def validate_hdf5_contract(path: str | Path) -> None:
     """Validate the minimal truth HDF5 contract."""
 
-    with h5py.File(path, "r") as h5:
+    with open_h5_read(path) as h5:
         _require_absent(h5, "channel/cfr")
         _require_absent(h5, "derived/rtt_like_m")
         _require_absent(h5, "derived/rtt_like_s")
@@ -583,8 +584,9 @@ def _validate_product_aware_full_contract(h5: h5py.File) -> None:
             _validate_observation_cfr_est_shape_if_present(h5)
         _validate_observation_shapes(h5)
         _validate_bler_contract(h5)
-        _validate_nr_pusch_fields_if_applicable(h5)
-        _validate_nr_srs_fields_if_applicable(h5)
+        include_array = OUTPUT_PRODUCT_ARRAY in products
+        _validate_nr_pusch_fields_if_applicable(h5, include_array=include_array)
+        _validate_nr_srs_fields_if_applicable(h5, include_array=include_array)
     else:
         for group_path in REQUIRED_OBSERVATION_GROUPS:
             _require_absent(h5, group_path)
@@ -1239,11 +1241,58 @@ def _validate_values(h5: h5py.File) -> None:
             msg = "sample path vertex_count must include TX/RX endpoints"
             raise SchemaValidationError(msg)
     if _observation_enabled(h5):
-        for dataset_path in ("observation/cfr_est", "observation/snr_db", "evaluation/nmse_db"):
-            values = h5[dataset_path][()]
-            if not np.all(np.isfinite(values)):
-                msg = f"/{dataset_path} must contain finite values"
-                raise SchemaValidationError(msg)
+        _validate_receiver_values(h5)
+
+
+def _validate_receiver_values(h5: h5py.File) -> None:
+    """Honor explicit missing-data masks without relaxing legacy file checks."""
+    obs = h5["observation"]
+    ev = h5["evaluation"]
+    cfr = obs["cfr_est"][()]
+    if not np.isfinite(cfr).all():
+        raise SchemaValidationError("/observation/cfr_est must contain finite values")
+    snr = obs["snr_db"][()]
+    if "awgn_enabled" in obs and not bool(obs["awgn_enabled"][()]):
+        if not np.isnan(snr).all():
+            raise SchemaValidationError("disabled AWGN must not report a measured SNR")
+        if "waveform/noise_variance" in h5 and np.any(h5["waveform/noise_variance"][()] != 0):
+            raise SchemaValidationError("disabled AWGN requires zero noise variance")
+    elif not np.isfinite(snr).all():
+        raise SchemaValidationError("/observation/snr_db must contain finite values")
+    if "detection_available" in obs and not bool(obs["detection_available"][()]):
+        if np.any(obs["detection_success"][()]) or "detection_rate" in ev:
+            raise SchemaValidationError("absent detector cannot report detection results")
+
+    if "decode_completed" not in obs and "metric_valid_mask" not in ev:
+        if not np.isfinite(ev["nmse_db"][()]).all():
+            raise SchemaValidationError("/evaluation/nmse_db must contain finite values")
+        return
+    _require_present(h5, (
+        "observation/decode_completed", "observation/failure_code",
+        "evaluation/metric_valid_mask", "evaluation/nmse_total_available",
+        "evaluation/amplitude_error_db", "evaluation/phase_error_rad", "evaluation/correlation",
+    ), kind=h5py.Dataset)
+    valid = obs["valid_mask"][()].astype(bool)
+    estimated = obs["estimation_success"][()].astype(bool)
+    decoded = obs["decode_completed"][()].astype(bool)
+    if decoded.shape != valid.shape or not np.array_equal(valid, estimated & decoded):
+        raise SchemaValidationError("inconsistent PUSCH receiver status")
+    expected = (~estimated).astype(np.uint8) | ((~decoded).astype(np.uint8) << 1)
+    if not np.array_equal(obs["failure_code"][()], expected):
+        raise SchemaValidationError("inconsistent PUSCH failure_code")
+    if np.any(cfr[~estimated] != 0):
+        raise SchemaValidationError("failed estimates must be zero-filled")
+    mask = ev["metric_valid_mask"][()].astype(bool)
+    if mask.shape != valid.shape or np.any(mask & ~valid):
+        raise SchemaValidationError("invalid links must be excluded from metrics")
+    for key in ("nmse_db", "nmse_db_total", "amplitude_error_db", "phase_error_rad", "correlation"):
+        present = mask
+        if key == "nmse_db_total" and not bool(ev["nmse_total_available"][()]):
+            present = np.zeros_like(mask)
+        values = ev[key][()]
+        if (values.shape != valid.shape or not np.isfinite(values[present]).all()
+                or not np.isnan(values[~present]).all()):
+            raise SchemaValidationError(f"/evaluation/{key} inconsistent with metric mask")
 
 
 def _validate_ranging(h5: h5py.File) -> None:
@@ -1305,14 +1354,21 @@ def _validate_ranging_estimator_common(
             msg = f"Missing index_order attribute on /{group_path}/{name}"
             raise SchemaValidationError(msg)
     success = group["detection_success"][()].astype(np.bool_)
+    scored = success  # Legacy files required truth for every detection.
+    if "range_error_valid" in group:
+        mask = group["range_error_valid"]
+        if mask.shape != link_shape or mask.dtype.kind != "b" or "index_order" not in mask.attrs:
+            raise SchemaValidationError(f"/{group_path}/range_error_valid must be a link mask")
+        scored = mask[()]
+        if np.any(scored & ~success):
+            raise SchemaValidationError("failed ranging detections cannot have range errors")
     for name in ("toa_est_s", "one_way_range_est_m", "rtt_equiv_s", "range_error_m"):
         values = group[name][()]
-        if not np.all(np.isfinite(values[success])):
-            msg = f"/{group_path}/{name} must be finite where detection_success is true"
-            raise SchemaValidationError(msg)
-        if not np.all(np.isnan(values[~success])):
-            msg = f"/{group_path}/{name} must be NaN where detection_success is false"
-            raise SchemaValidationError(msg)
+        available = scored if name == "range_error_m" else success
+        if not np.isfinite(values[available]).all():
+            raise SchemaValidationError(f"/{group_path}/{name} must be finite where available")
+        if not np.isnan(values[~available]).all():
+            raise SchemaValidationError(f"/{group_path}/{name} must be NaN where unavailable")
     if "selected_delay_bin" in group:
         selected = group["selected_delay_bin"][()]
         if not np.all(selected[success] >= 0):
@@ -1374,6 +1430,15 @@ def _validate_observation_cfr_est_shape_if_present(h5: h5py.File) -> None:
         raise SchemaValidationError(msg)
 
 
+NR_ARRAY_REQUIRED_FIELDS = (
+    "array/rx_snapshot_matrix",
+    "array/aoa_label_rad",
+    "array/aoa_heatmap_label",
+    "array/angle_grid_rad",
+    "array/spectrum_policy",
+)
+
+
 NR_PUSCH_REQUIRED_FIELDS = (
     "waveform/num_prb",
     "waveform/subcarrier_spacing_khz",
@@ -1393,16 +1458,13 @@ NR_PUSCH_REQUIRED_FIELDS = (
     "waveform/serving_rx_index",
     "waveform/path_loss_db",
     "waveform/power_clipped_flag",
-    "array/rx_snapshot_matrix",
-    "array/aoa_label_rad",
-    "array/aoa_heatmap_label",
-    "array/angle_grid_rad",
-    "array/spectrum_policy",
     "receiver/mimo_detector",
 )
 
 
-def _validate_nr_pusch_fields_if_applicable(h5: h5py.File) -> None:
+def _validate_nr_pusch_fields_if_applicable(
+    h5: h5py.File, *, include_array: bool = True,
+) -> None:
     """When waveform/standard == 'nr_pusch', enforce NR-specific fields."""
     if "waveform/standard" not in h5:
         return
@@ -1450,7 +1512,9 @@ def _validate_nr_pusch_fields_if_applicable(h5: h5py.File) -> None:
             )
     _validate_nr_pusch_waveform_grid_shapes(h5)
     _validate_common_power_fields(h5)
-    _validate_nr_pusch_array_shapes(h5)
+    if include_array:
+        _require_present(h5, NR_ARRAY_REQUIRED_FIELDS, kind=h5py.Dataset)
+        _validate_nr_pusch_array_shapes(h5)
 
 
 def _validate_nr_pusch_waveform_grid_shapes(h5: h5py.File) -> None:
@@ -1587,11 +1651,6 @@ NR_SRS_REQUIRED_FIELDS = (
     "waveform/srs_tx_power_dbm",
     "waveform/srs_power_scale_linear",
     "observation/cfr_est_resource",
-    "array/rx_snapshot_matrix",
-    "array/aoa_label_rad",
-    "array/aoa_heatmap_label",
-    "array/angle_grid_rad",
-    "array/spectrum_policy",
 )
 
 
@@ -1622,7 +1681,9 @@ MULTIUSER_SRS_REQUIRED_FIELDS = (
 )
 
 
-def _validate_nr_srs_fields_if_applicable(h5: h5py.File) -> None:
+def _validate_nr_srs_fields_if_applicable(
+    h5: h5py.File, *, include_array: bool = True,
+) -> None:
     """When waveform/standard == 'nr_srs', enforce stage-2 SRS subset fields."""
 
     if "waveform/standard" not in h5:
@@ -1727,20 +1788,22 @@ def _validate_nr_srs_fields_if_applicable(h5: h5py.File) -> None:
         msg = "/waveform/tx_grid and /waveform/rx_grid OFDM dimensions must match"
         raise SchemaValidationError(msg)
 
-    link_shape = rx_grid.shape[:3]
-    num_rx_ant = rx_grid.shape[3]
-    snapshot_matrix = h5["array/rx_snapshot_matrix"]
-    aoa = h5["array/aoa_label_rad"]
-    angle_grid = h5["array/angle_grid_rad"]
-    if snapshot_matrix.shape != (*link_shape, num_rx_ant, num_rx_ant):
-        msg = "/array/rx_snapshot_matrix must match SRS RX grid receiver antennas"
-        raise SchemaValidationError(msg)
-    if aoa.shape != (*link_shape, 2):
-        msg = "/array/aoa_label_rad must match SRS link dimensions"
-        raise SchemaValidationError(msg)
-    if angle_grid.ndim != 3 or angle_grid.shape[-1] != 2:
-        msg = "/array/angle_grid_rad must have shape [zenith,azimuth,2]"
-        raise SchemaValidationError(msg)
+    if include_array:
+        _require_present(h5, NR_ARRAY_REQUIRED_FIELDS, kind=h5py.Dataset)
+        link_shape = rx_grid.shape[:3]
+        num_rx_ant = rx_grid.shape[3]
+        snapshot_matrix = h5["array/rx_snapshot_matrix"]
+        aoa = h5["array/aoa_label_rad"]
+        angle_grid = h5["array/angle_grid_rad"]
+        if snapshot_matrix.shape != (*link_shape, num_rx_ant, num_rx_ant):
+            msg = "/array/rx_snapshot_matrix must match SRS RX grid receiver antennas"
+            raise SchemaValidationError(msg)
+        if aoa.shape != (*link_shape, 2):
+            msg = "/array/aoa_label_rad must match SRS link dimensions"
+            raise SchemaValidationError(msg)
+        if angle_grid.ndim != 3 or angle_grid.shape[-1] != 2:
+            msg = "/array/angle_grid_rad must have shape [zenith,azimuth,2]"
+            raise SchemaValidationError(msg)
     for dataset_path in (
         "waveform/tx_grid",
         "waveform/rx_grid",
@@ -2137,6 +2200,13 @@ def _validate_bler_contract(h5: h5py.File) -> None:
     num_block_errors = int(h5["evaluation/num_block_errors"][()])
     bler = float(h5["evaluation/bler"][()])
 
+    if num_blocks == 0 and "observation/decode_completed" in h5:
+        if (np.any(h5["observation/valid_mask"][()]) or num_block_errors != 0
+                or int(h5["evaluation/num_bits"][()]) != 0
+                or int(h5["evaluation/num_bit_errors"][()]) != 0
+                or not np.isnan(bler) or not np.isnan(h5["evaluation/ber"][()])):
+            raise SchemaValidationError("missing PUSCH block counts require all receivers invalid")
+        return
     if num_blocks <= 0:
         raise SchemaValidationError(
             f"/evaluation/num_blocks must be > 0, got {num_blocks}"

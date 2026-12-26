@@ -83,6 +83,7 @@ class ObservationImpairmentChain:
         random_seed: int,
         impairment_config: ImpairmentConfig | None = None,
         awgn_enabled: bool = True,
+        ebno_db: float | None = None,
         noise_mode: str = "relative_snr",
         thermal_noise_power_mw: float | np.ndarray | torch.Tensor | None = None,
         thermal_noise_config: dict[str, float] | None = None,
@@ -91,7 +92,10 @@ class ObservationImpairmentChain:
         self.sample_rate_hz = float(sample_rate_hz)
         self.random_seed = int(random_seed)
         self.impairment_config = impairment_config
-        self.awgn_enabled = bool(awgn_enabled)
+        self.ebno_db = ebno_db
+        self.awgn_enabled = bool(
+            awgn_enabled and getattr(impairment_config, "awgn_enabled", True)
+        )
         self.noise_mode = noise_mode_from_config({"noise_mode": noise_mode})
         self.thermal_noise_power_mw = thermal_noise_power_mw
         self.thermal_noise_config = dict(thermal_noise_config or {})
@@ -158,7 +162,7 @@ class ObservationImpairmentChain:
             / torch.clamp(noise_variance, min=1e-30)
         )
         if not self.awgn_enabled:
-            snr = torch.full_like(snr, float(snr_db), dtype=torch.float32)
+            snr = torch.full_like(snr, torch.nan)
         rssi_dbm = torch.as_tensor(
             mw_to_dbm(_to_numpy(signal_power)),
             dtype=torch.float32,
@@ -185,10 +189,14 @@ class ObservationImpairmentChain:
         config = self.impairment_config
         awgn_config = {
             "enabled": self.awgn_enabled,
-            "snr_db": snr_db,
-            "noise_mode": self.noise_mode,
+            "snr_db": snr_db if self.awgn_enabled else None,
+            "noise_mode": self.noise_mode if self.awgn_enabled else "disabled",
         }
-        if self.thermal_noise_config:
+        if not self.awgn_enabled:
+            awgn_config["noise_variance"] = 0.0
+        elif self.ebno_db is not None:
+            awgn_config.update(noise_mode="ebno", ebno_db=float(self.ebno_db), snr_db=None)
+        elif self.thermal_noise_config:
             awgn_config.update(self.thermal_noise_config)
         if config is None:
             return ImpairmentSpec(

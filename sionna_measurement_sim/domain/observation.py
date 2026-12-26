@@ -54,6 +54,10 @@ class ObservationResult:
     phase_offset_rad: np.ndarray
     agc_gain_db: np.ndarray
     clipping_flag: np.ndarray
+    awgn_enabled: bool = True
+    detection_available: bool = True
+    # None for protocols without a decoder. Completion is distinct from CRC success.
+    decode_completed: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         cfr_est = np.asarray(self.cfr_est, dtype=np.complex64)
@@ -89,7 +93,20 @@ class ObservationResult:
             require_shape(name, value, link_shape)
         require_shape("agc_gain_db", agc_gain_db, (snapshot, rx))
         require_finite("cfr_est", cfr_est)
-        require_finite("snr_db", snr_db)
+        if self.awgn_enabled:
+            require_finite("snr_db", snr_db)
+        elif not np.isnan(snr_db).all():
+            raise ValueError("SNR must be unavailable when AWGN is disabled")
+        if not self.detection_available and np.any(detection_success):
+            raise ValueError("a missing detector cannot report a detection")
+        if self.decode_completed is not None:
+            decoded = np.asarray(self.decode_completed, dtype=np.bool_)
+            require_shape("decode_completed", decoded, link_shape)
+            if not np.array_equal(valid_mask, estimation_success & decoded):
+                raise ValueError("valid_mask must reflect both estimation and decoding")
+            if np.any(cfr_est[~estimation_success] != 0):
+                raise ValueError("failed estimates must be zero-filled")
+            object.__setattr__(self, "decode_completed", decoded)
         require_finite("rssi_dbm", rssi_dbm)
         require_finite("noise_power_dbm", noise_power_dbm)
 
@@ -149,15 +166,18 @@ class EvaluationResult:
     amplitude_error_db: np.ndarray
     phase_error_rad: np.ndarray
     correlation: np.ndarray
-    detection_rate: float
+    detection_rate: float | None
     estimation_failure_rate: float
-    # NR PUSCH link-level metrics (placeholder until full PUSCH receiver)
+    # NR PUSCH transport-block metrics
     ber: float = 0.0
     bler: float = 0.0
     num_bit_errors: int = 0
     num_bits: int = 0
     num_block_errors: int = 0
     num_blocks: int = 0
+    # Legacy results have finite arrays everywhere. Masked metrics use NaN elsewhere.
+    metric_valid_mask: np.ndarray | None = None
+    nmse_total_available: bool = True
 
     def __post_init__(self) -> None:
         nmse_db = np.asarray(self.nmse_db, dtype=np.float32)
@@ -167,15 +187,25 @@ class EvaluationResult:
         correlation = np.asarray(self.correlation, dtype=np.float32)
         require_shape("nmse_db", nmse_db, (None, None, None))
         require_shape("nmse_db_total", nmse_db_total, nmse_db.shape)
+        mask = np.ones(nmse_db.shape, dtype=np.bool_)
+        if self.metric_valid_mask is not None:
+            mask = np.asarray(self.metric_valid_mask, dtype=np.bool_)
+            require_shape("metric_valid_mask", mask, nmse_db.shape)
+            object.__setattr__(self, "metric_valid_mask", mask)
         for name, value in (
+            ("nmse_db", nmse_db),
+            ("nmse_db_total", nmse_db_total),
             ("amplitude_error_db", amplitude_error_db),
             ("phase_error_rad", phase_error_rad),
             ("correlation", correlation),
         ):
             require_shape(name, value, nmse_db.shape)
-            require_finite(name, value)
-        require_finite("nmse_db", nmse_db)
-        require_finite("nmse_db_total", nmse_db_total)
+            present = mask
+            if name == "nmse_db_total" and not self.nmse_total_available:
+                present = np.zeros_like(mask)
+            require_finite(name, value[present])
+            if not np.isnan(value[~present]).all():
+                raise ValueError(f"{name} must be NaN when unavailable")
 
         object.__setattr__(self, "nmse_db", nmse_db)
         object.__setattr__(self, "nmse_db_total", nmse_db_total)
@@ -219,13 +249,13 @@ class CalibrationResult:
 class DiagnosticsReport:
     """Aggregate diagnostics summary across all links."""
 
-    median_nmse_db: float
-    median_snr_db: float
-    median_phase_error_rad: float
-    detection_rate: float
+    median_nmse_db: float | None
+    median_snr_db: float | None
+    median_phase_error_rad: float | None
+    detection_rate: float | None
     estimation_failure_rate: float
-    worst_link_nmse_db: float
-    worst_link_index: tuple[int, int, int]  # (snapshot, tx, rx)
+    worst_link_nmse_db: float | None
+    worst_link_index: tuple[int, int, int] | None  # (snapshot, tx, rx)
     num_links: int
     num_failed_links: int
 
@@ -237,7 +267,7 @@ class DiagnosticsReport:
             "detection_rate": self.detection_rate,
             "estimation_failure_rate": self.estimation_failure_rate,
             "worst_link_nmse_db": self.worst_link_nmse_db,
-            "worst_link_index": list(self.worst_link_index),
+            "worst_link_index": list(self.worst_link_index) if self.worst_link_index else None,
             "num_links": self.num_links,
             "num_failed_links": self.num_failed_links,
         }
@@ -250,22 +280,29 @@ class DiagnosticsReport:
     ) -> DiagnosticsReport:
         import numpy as np
 
-        nmse = evaluation.nmse_db.ravel()
-        valid = observation.valid_mask.ravel()
-        snr = observation.snr_db.ravel()
-        phase = evaluation.phase_error_rad.ravel()
-        num_links = int(np.prod(evaluation.nmse_db.shape))
-        num_failed = int(np.sum(~observation.estimation_success))
-        worst_idx_flat = int(np.argmax(nmse))
-        worst_idx = np.unravel_index(worst_idx_flat, evaluation.nmse_db.shape)
+        nmse = evaluation.nmse_db
+        valid = observation.valid_mask & observation.estimation_success
+        if evaluation.metric_valid_mask is not None:
+            valid &= evaluation.metric_valid_mask
+        num_links = nmse.size
+        num_failed = int(np.sum(~observation.valid_mask | ~observation.estimation_success))
+        worst_idx = None
+        if valid.any():
+            index = np.argmax(np.where(valid, nmse, -np.inf))
+            worst_idx = tuple(int(i) for i in np.unravel_index(index, nmse.shape))
+
+        def median(values: np.ndarray) -> float | None:
+            selected = values[valid & np.isfinite(values)]
+            return float(np.median(selected)) if selected.size else None
+
         return cls(
-            median_nmse_db=float(np.median(nmse[valid])) if np.any(valid) else 0.0,
-            median_snr_db=float(np.median(snr[valid])) if np.any(valid) else 0.0,
-            median_phase_error_rad=float(np.median(np.abs(phase[valid]))) if np.any(valid) else 0.0,
-            detection_rate=float(evaluation.detection_rate),
+            median_nmse_db=median(nmse),
+            median_snr_db=median(observation.snr_db),
+            median_phase_error_rad=median(np.abs(evaluation.phase_error_rad)),
+            detection_rate=evaluation.detection_rate,
             estimation_failure_rate=float(evaluation.estimation_failure_rate),
-            worst_link_nmse_db=float(nmse[worst_idx_flat]),
-            worst_link_index=tuple(int(i) for i in worst_idx),
+            worst_link_nmse_db=float(nmse[worst_idx]) if worst_idx else None,
+            worst_link_index=worst_idx,
             num_links=num_links,
             num_failed_links=num_failed,
         )

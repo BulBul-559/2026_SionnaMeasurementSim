@@ -859,7 +859,16 @@ def _write_observation(h5: h5py.File, result: MeasurementSimulationResult) -> No
         index_order="snapshot,tx,rx,rx_ant,tx_ant,subcarrier",
     )
     _write_dataset(group, "valid_mask", observation.valid_mask)
+    _write_scalar(group, "awgn_enabled", observation.awgn_enabled)
+    _write_scalar(group, "detection_available", observation.detection_available)
     _write_dataset(group, "detection_success", observation.detection_success)
+    if observation.decode_completed is not None:
+        _write_dataset(group, "decode_completed", observation.decode_completed)
+        # Bit 0: LS failed. Bit 1: decoder failed (distinct from a failed CRC).
+        failure_code = (~observation.estimation_success).astype(np.uint8)
+        failure_code |= (~observation.decode_completed).astype(np.uint8) << 1
+        _write_dataset(group, "failure_code", failure_code)
+        group["failure_code"].attrs["bits"] = "0:estimate_failed,1:decoder_failed"
     _write_dataset(group, "estimation_success", observation.estimation_success)
     _write_dataset(group, "snr_db", observation.snr_db, unit="dB")
     _write_dataset(group, "rssi_dbm", observation.rssi_dbm, unit="dBm")
@@ -1167,6 +1176,10 @@ def _write_ranging(h5: h5py.File, result: MeasurementSimulationResult) -> None:
                        index_order="snapshot,tx,rx")
         _write_dataset(estimator, "range_error_m", ranging.pdp_peak.range_error_m, unit="m",
                        index_order="snapshot,tx,rx")
+        _write_dataset(
+            estimator, "range_error_valid", np.isfinite(ranging.pdp_peak.range_error_m),
+            index_order="snapshot,tx,rx",
+        )
         _write_dataset(estimator, "detection_success", ranging.pdp_peak.detection_success,
                        index_order="snapshot,tx,rx")
         _write_dataset(estimator, "selected_delay_bin", ranging.pdp_peak.selected_delay_bin,
@@ -1195,6 +1208,10 @@ def _write_ranging(h5: h5py.File, result: MeasurementSimulationResult) -> None:
                        index_order="snapshot,tx,rx")
         _write_dataset(estimator, "range_error_m", ranging.phase_slope.range_error_m, unit="m",
                        index_order="snapshot,tx,rx")
+        _write_dataset(
+            estimator, "range_error_valid", np.isfinite(ranging.phase_slope.range_error_m),
+            index_order="snapshot,tx,rx",
+        )
         _write_dataset(estimator, "detection_success", ranging.phase_slope.detection_success,
                        index_order="snapshot,tx,rx")
         _write_dataset(
@@ -1250,7 +1267,13 @@ def _write_evaluation(h5: h5py.File, result: MeasurementSimulationResult) -> Non
     _write_dataset(group, "amplitude_error_db", evaluation.amplitude_error_db, unit="dB")
     _write_dataset(group, "phase_error_rad", evaluation.phase_error_rad, unit="rad")
     _write_dataset(group, "correlation", evaluation.correlation)
-    _write_scalar(group, "detection_rate", np.float32(evaluation.detection_rate))
+    if evaluation.detection_rate is not None:
+        _write_scalar(group, "detection_rate", np.float32(evaluation.detection_rate))
+    if evaluation.metric_valid_mask is not None:
+        _write_dataset(group, "metric_valid_mask", evaluation.metric_valid_mask)
+        _write_scalar(group, "nmse_total_available", evaluation.nmse_total_available)
+        group["amplitude_error_db"].attrs["definition"] = "20log10(rms_est/rms_ref)"
+        group["phase_error_rad"].attrs["definition"] = "mean_absolute_wrapped_phase_error"
     _write_scalar(
         group,
         "estimation_failure_rate",

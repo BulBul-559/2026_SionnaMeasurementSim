@@ -10,54 +10,57 @@ from sionna_measurement_sim.ranging.config import (
     PdpPeakRangingConfig,
     PhaseSlopeRangingConfig,
 )
+from sionna_measurement_sim.ranging.frequency import RangingFrequencyAxis
 from sionna_measurement_sim.ranging.result import PdpPeakResult, PhaseSlopeResult
 
 
 def estimate_pdp_peak(
     cfr_est: np.ndarray,
-    frequency_grid: FrequencyGrid,
-    truth_first_path_delay_s: np.ndarray,
-    config: PdpPeakRangingConfig,
+    frequency_grid: FrequencyGrid | RangingFrequencyAxis,
+    truth_first_path_delay_s: np.ndarray | None = None,
+    config: PdpPeakRangingConfig | None = None,
     *,
+    valid_mask: np.ndarray | None = None,
     write_rtt_equivalent: bool = True,
 ) -> PdpPeakResult:
     """Estimate ToA by locating the first detectable PDP peak."""
 
+    config = config or PdpPeakRangingConfig()
     cfr = _as_cfr6(cfr_est)
     snapshots, tx_count, rx_count = cfr.shape[:3]
-    subcarriers = cfr.shape[-1]
-    spacing_hz = _subcarrier_spacing_hz(frequency_grid)
-    n_fft = int(subcarriers * config.oversampling_factor)
-    delay_step_s = 1.0 / (spacing_hz * n_fft)
+    valid = _valid_links(cfr, frequency_grid, valid_mask)
+    axis = (RangingFrequencyAxis.from_grid(frequency_grid)
+            if isinstance(frequency_grid, FrequencyGrid) else frequency_grid)
+    n_fft = axis.fft_size * config.oversampling_factor
+    delay_step_s = 1.0 / (axis.spacing_hz * n_fft)
     max_bin = n_fft
     if config.max_delay_s is not None:
         max_bin = max(1, min(n_fft, int(np.floor(config.max_delay_s / delay_step_s)) + 1))
 
-    window = _window(subcarriers, config.window).astype(np.float32)
+    # Use the same window for identical physical bins, even across a DC gap.
+    window = _window(axis.fft_size, config.window).astype(np.float32)
+    window = window[axis.bin_offsets + axis.fft_size // 2]
     toa = _nan_float((snapshots, tx_count, rx_count))
     one_way = _nan_float((snapshots, tx_count, rx_count))
     rtt_equiv = _nan_float((snapshots, tx_count, rx_count))
-    error = _nan_float((snapshots, tx_count, rx_count))
     selected_bin = np.full((snapshots, tx_count, rx_count), -1, dtype=np.int32)
     peak_power = _nan_float((snapshots, tx_count, rx_count))
     peak_snr = _nan_float((snapshots, tx_count, rx_count))
     success = np.zeros((snapshots, tx_count, rx_count), dtype=np.bool_)
 
-    truth_range = _truth_range_by_snapshot(truth_first_path_delay_s, snapshots)
     threshold_ratio = 10.0 ** (config.relative_threshold_db / 10.0)
     for snapshot in range(snapshots):
         for tx in range(tx_count):
             for rx in range(rx_count):
-                if not np.isfinite(truth_range[snapshot, tx, rx]):
+                if not valid[snapshot, tx, rx]:
                     continue
                 link_cfr = cfr[snapshot, tx, rx]
-                if not np.any(np.isfinite(link_cfr)):
+                if not np.all(np.isfinite(link_cfr)):
                     continue
-                profile = np.fft.ifft(
-                    link_cfr * window[np.newaxis, np.newaxis, :],
-                    n=n_fft,
-                    axis=-1,
+                spectrum = axis.to_fft_grid(
+                    link_cfr * window, oversampling=config.oversampling_factor,
                 )
+                profile = np.fft.ifft(spectrum, axis=-1)
                 power = np.mean(np.abs(profile) ** 2, axis=(0, 1)).astype(np.float64)
                 power = power[:max_bin]
                 if power.size == 0 or not np.any(np.isfinite(power)):
@@ -80,9 +83,7 @@ def estimate_pdp_peak(
                     max_cluster_gap=max(1, config.oversampling_factor),
                 )
                 noise_floor = float(np.nanmedian(power))
-                snr_db = _linear_to_db(
-                    strongest_power / max(noise_floor, np.finfo(np.float64).tiny)
-                )
+                snr_db = _linear_to_db(strongest_power) - _linear_to_db(noise_floor)
                 if snr_db < config.min_peak_snr_db:
                     continue
 
@@ -97,7 +98,6 @@ def estimate_pdp_peak(
                 one_way[snapshot, tx, rx] = est_range
                 if write_rtt_equivalent:
                     rtt_equiv[snapshot, tx, rx] = 2.0 * est_toa
-                error[snapshot, tx, rx] = est_range - truth_range[snapshot, tx, rx]
                 selected_bin[snapshot, tx, rx] = coarse_bin
                 peak_power[snapshot, tx, rx] = float(power[coarse_bin])
                 peak_snr[snapshot, tx, rx] = snr_db
@@ -107,7 +107,7 @@ def estimate_pdp_peak(
         toa_est_s=toa,
         one_way_range_est_m=one_way,
         rtt_equiv_s=rtt_equiv,
-        range_error_m=error,
+        range_error_m=score_range_error(one_way, truth_first_path_delay_s),
         detection_success=success,
         selected_delay_bin=selected_bin,
         peak_power_linear=peak_power,
@@ -117,30 +117,31 @@ def estimate_pdp_peak(
 
 def estimate_phase_slope(
     cfr_est: np.ndarray,
-    frequency_grid: FrequencyGrid,
-    truth_first_path_delay_s: np.ndarray,
-    config: PhaseSlopeRangingConfig,
+    frequency_grid: FrequencyGrid | RangingFrequencyAxis,
+    truth_first_path_delay_s: np.ndarray | None = None,
+    config: PhaseSlopeRangingConfig | None = None,
     *,
+    valid_mask: np.ndarray | None = None,
     write_rtt_equivalent: bool = True,
 ) -> PhaseSlopeResult:
     """Estimate ToA from the CFR phase slope across subcarriers."""
 
+    config = config or PhaseSlopeRangingConfig()
     cfr = _as_cfr6(cfr_est)
     snapshots, tx_count, rx_count = cfr.shape[:3]
+    valid = _valid_links(cfr, frequency_grid, valid_mask)
     frequencies = np.asarray(frequency_grid.frequencies_hz, dtype=np.float64)
     centered_f = frequencies - float(np.mean(frequencies))
     toa = _nan_float((snapshots, tx_count, rx_count))
     one_way = _nan_float((snapshots, tx_count, rx_count))
     rtt_equiv = _nan_float((snapshots, tx_count, rx_count))
-    error = _nan_float((snapshots, tx_count, rx_count))
     residual = _nan_float((snapshots, tx_count, rx_count))
     success = np.zeros((snapshots, tx_count, rx_count), dtype=np.bool_)
-    truth_range = _truth_range_by_snapshot(truth_first_path_delay_s, snapshots)
 
     for snapshot in range(snapshots):
         for tx in range(tx_count):
             for rx in range(rx_count):
-                if not np.isfinite(truth_range[snapshot, tx, rx]):
+                if not valid[snapshot, tx, rx]:
                     continue
                 estimates: list[float] = []
                 estimate_weights: list[float] = []
@@ -152,9 +153,11 @@ def estimate_phase_slope(
                         mean_power = float(np.mean(power))
                         if mean_power < config.min_mean_power or not np.all(np.isfinite(h)):
                             continue
-                        phase = np.angle(h)
+                        if np.count_nonzero(power) < 2:
+                            continue
+                        phase = np.angle(h).astype(np.float64)
                         if config.unwrap:
-                            phase = np.unwrap(phase)
+                            phase = _unwrap_phase(phase, frequencies)
                         slope, intercept = _weighted_line_fit(centered_f, phase, power)
                         est_toa = -slope / (2.0 * np.pi)
                         if not np.isfinite(est_toa) or est_toa < 0.0:
@@ -177,7 +180,6 @@ def estimate_phase_slope(
                 one_way[snapshot, tx, rx] = est_range
                 if write_rtt_equivalent:
                     rtt_equiv[snapshot, tx, rx] = 2.0 * est_toa
-                error[snapshot, tx, rx] = est_range - truth_range[snapshot, tx, rx]
                 residual[snapshot, tx, rx] = _weighted_median(
                     np.asarray(residuals, dtype=np.float64),
                     np.asarray(estimate_weights, dtype=np.float64),
@@ -188,7 +190,7 @@ def estimate_phase_slope(
         toa_est_s=toa,
         one_way_range_est_m=one_way,
         rtt_equiv_s=rtt_equiv,
-        range_error_m=error,
+        range_error_m=score_range_error(one_way, truth_first_path_delay_s),
         detection_success=success,
         fit_residual_rad=residual,
     )
@@ -202,13 +204,34 @@ def _as_cfr6(cfr_est: np.ndarray) -> np.ndarray:
     return cfr
 
 
-def _subcarrier_spacing_hz(frequency_grid: FrequencyGrid) -> float:
-    frequencies = np.asarray(frequency_grid.frequencies_hz, dtype=np.float64)
-    diffs = np.diff(frequencies)
-    if diffs.size == 0 or not np.all(diffs > 0):
-        msg = "frequency_grid must contain strictly increasing subcarrier frequencies"
-        raise ValueError(msg)
-    return float(np.median(diffs))
+def _valid_links(
+    cfr: np.ndarray,
+    axis: FrequencyGrid | RangingFrequencyAxis,
+    valid_mask: np.ndarray | None,
+) -> np.ndarray:
+    if cfr.shape[-1] < 2 or axis.frequencies_hz.size != cfr.shape[-1]:
+        raise ValueError("ranging requires at least two subcarriers matching the frequency axis")
+    if valid_mask is None:
+        return np.ones(cfr.shape[:3], dtype=np.bool_)
+    valid = np.asarray(valid_mask, dtype=np.bool_)
+    if valid.shape != cfr.shape[:3]:
+        raise ValueError("valid_mask must match [snapshot,tx,rx]")
+    return valid
+
+
+def _unwrap_phase(phase: np.ndarray, frequencies: np.ndarray) -> np.ndarray:
+    """Use adjacent tones to resolve missing turns across a sparse frequency gap."""
+    gaps = np.diff(frequencies)
+    step = float(np.min(gaps))
+    adjacent = np.isclose(gaps, step, rtol=1e-8)
+    if adjacent.all():
+        return np.unwrap(phase)
+    increments = np.angle(np.exp(1j * np.diff(phase)))
+    expected = np.median(increments[adjacent]) * gaps[~adjacent] / step
+    increments[~adjacent] += 2 * np.pi * np.rint(
+        (expected - increments[~adjacent]) / (2 * np.pi)
+    )
+    return phase[0] + np.r_[0.0, np.cumsum(increments)]
 
 
 def _window(size: int, name: str) -> np.ndarray:
@@ -288,12 +311,25 @@ def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
     return float(sorted_values[int(np.searchsorted(cdf, cutoff, side="left"))])
 
 
-def _truth_range_by_snapshot(truth_first_path_delay_s: np.ndarray, snapshots: int) -> np.ndarray:
-    truth = np.asarray(truth_first_path_delay_s, dtype=np.float32)
-    if truth.ndim != 2:
-        msg = "truth_first_path_delay_s must have shape [tx,rx]"
-        raise ValueError(msg)
-    return np.broadcast_to(truth[np.newaxis, ...] * SPEED_OF_LIGHT_MPS, (snapshots, *truth.shape))
+def score_range_error(
+    one_way_range_est_m: np.ndarray,
+    truth_first_path_delay_s: np.ndarray | None,
+) -> np.ndarray:
+    """Optional post-estimation scoring, independent of detection and peak selection."""
+    estimated = np.asarray(one_way_range_est_m, dtype=np.float64)
+    if estimated.ndim != 3:
+        raise ValueError("expected one_way_range_est_m with shape [snapshot,tx,rx]")
+    error = _nan_float(estimated.shape)
+    if truth_first_path_delay_s is None:
+        return error
+    truth = np.asarray(truth_first_path_delay_s, dtype=np.float64)
+    if truth.shape == estimated.shape[1:]:
+        truth = np.broadcast_to(truth, estimated.shape)
+    if truth.shape != estimated.shape:
+        raise ValueError("first path delay must match [tx,rx] or [snapshot,tx,rx]")
+    valid = np.isfinite(estimated) & np.isfinite(truth) & (truth >= 0)
+    error[valid] = estimated[valid] - truth[valid] * SPEED_OF_LIGHT_MPS
+    return error
 
 
 def _nan_float(shape: tuple[int, ...]) -> np.ndarray:
