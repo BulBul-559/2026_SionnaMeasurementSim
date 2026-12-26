@@ -93,6 +93,31 @@ def to_project_path_vertices(value: np.ndarray) -> np.ndarray:
     raise ValueError(msg)
 
 
+def broadcast_path_metadata(array: np.ndarray, coefficients: tuple[int, ...]) -> np.ndarray:
+    """Expand metadata over response ports, retaining interaction/vertex axes.
+
+    Sionna RT 2.0.1 uses spatial elements for explicit-array metadata when the
+    entire path set is empty. Coefficients still include every polarization.
+    Only that empty case can safely change a non-singleton antenna dimension.
+    """
+    shape = array.shape
+    if (
+        len(shape) < 5
+        or len(coefficients) != 5
+        or shape[:2] != coefficients[:2]
+        or shape[4] != coefficients[4]
+    ):
+        raise ValueError(f"path metadata and coefficient axes disagree: {shape}, {coefficients}")
+    target = (*coefficients, *shape[5:])
+    if shape == target:
+        return array
+    if shape[2:4] == (1, 1):
+        return np.broadcast_to(array, target)
+    if shape[4] == 0 and all(coefficients[i] in (shape[i], 2 * shape[i]) for i in (2, 3)):
+        return array.reshape(target)
+    raise ValueError(f"unexpected path antenna axes: {shape}, {coefficients}")
+
+
 def to_project_cir(
     raw_a: np.ndarray,
     raw_tau: np.ndarray,
@@ -122,8 +147,9 @@ def to_project_cir(
 
     a_tx = np.transpose(a, (5, 2, 0, 1, 3, 4))  # [time, tx, rx, rx_ant, tx_ant, path]
     tau_tx = np.transpose(tau, (2, 0, 1, 3, 4))  # [tx, rx, rx_ant, tx_ant, path]
-    if tau_tx.shape != valid_5d.shape:
-        tau_tx = np.broadcast_to(tau_tx, valid_5d.shape)
+    if a_tx.shape != (num_time_steps, *valid_5d.shape):
+        raise ValueError("CIR coefficients and valid axes disagree")
+    tau_tx = broadcast_path_metadata(tau_tx, valid_5d.shape)
 
     tau_6d = np.broadcast_to(
         tau_tx[np.newaxis, ...],

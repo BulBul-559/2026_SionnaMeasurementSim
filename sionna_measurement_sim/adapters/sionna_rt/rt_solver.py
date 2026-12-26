@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 
 from sionna_measurement_sim.adapters.sionna_rt.path_adapter import (
+    compact_path_fields,
     path_table_to_samples,
     paths_to_table,
 )
@@ -48,6 +49,10 @@ class SionnaRTConfig:
     compute_cfr: bool = True
     compute_cir: bool = True
     compute_path_samples: bool = True
+    extract_path_table: bool = True
+    # Legacy callers can retain the installed library's implicit defaults.
+    samples_per_src: int | None = None
+    max_num_paths_per_src: int | None = None
 
 
 @dataclass(frozen=True)
@@ -56,7 +61,7 @@ class SionnaRTTruthAdapterResult:
 
     truth: RTTruthResult | None
     link_summary: RTLinkSummary
-    path_table: PathTable
+    path_table: PathTable | None
     path_samples: PathSamples | None
     runtime_versions: dict[str, str]
     raw_cfr_shape: tuple[int, ...]
@@ -77,6 +82,11 @@ def run_sionna_rt_truth(
     scene, modules, tx_orientations, rx_orientations = _build_scene(
         topology, antenna, frequency, config,
     )
+    budget = {
+        key: value
+        for key in ("samples_per_src", "max_num_paths_per_src")
+        if (value := getattr(config, key)) is not None
+    }
     paths = modules["PathSolver"]()(
         scene=scene,
         max_depth=config.max_depth,
@@ -87,20 +97,32 @@ def run_sionna_rt_truth(
         diffraction=config.diffraction,
         synthetic_array=config.synthetic_array,
         seed=config.seed,
+        **budget,
     )
 
-    path_table, geometric_path_count, los_exists, nlos_exists = paths_to_table(paths)
-    link_summary = _build_link_summary_from_path_table(
-        path_table,
-        geometric_path_count=geometric_path_count,
-        los_exists=los_exists,
-        nlos_exists=nlos_exists,
-    )
-    path_samples = (
-        path_table_to_samples(path_table, topology)
-        if config.compute_path_samples
-        else None
-    )
+    if config.extract_path_table or config.compute_path_samples:
+        path_table, geometric_path_count, los_exists, nlos_exists = paths_to_table(paths)
+        valid = path_table.valid
+        link_summary = _build_link_summary_from_path_table(
+            path_table,
+            geometric_path_count=geometric_path_count,
+            los_exists=los_exists,
+            nlos_exists=nlos_exists,
+        )
+        path_samples = (
+            path_table_to_samples(path_table, topology) if config.compute_path_samples else None
+        )
+    else:
+        # A CFR/CIR request needs no vertices, primitive IDs or Python path-type strings.
+        path_table = path_samples = None
+        a, valid, los = compact_path_fields(paths)
+        geometric_path_count = np.count_nonzero(valid.any(axis=(2, 3)), axis=-1).astype(np.int32)
+        los_exists = (valid & los).any(axis=(2, 3, 4))
+        nlos_exists = (valid & ~los).any(axis=(2, 3, 4))
+        link_summary = _summarize(
+            valid, a, geometric_path_count, los_exists, nlos_exists,
+        )
+        del a, los
 
     raw_cfr_shape: tuple[int, ...] = ()
     internal_cfr_shape: tuple[int, ...] = ()
@@ -144,7 +166,7 @@ def run_sionna_rt_truth(
         cir_coefficients, cir_delays, cir_valid = to_project_cir(
             raw_cir_a,
             raw_cir_tau,
-            path_table.valid,
+            valid,
             config.num_time_steps,
         )
         cir_truth = CIRTruth(
@@ -265,10 +287,21 @@ def _build_link_summary_from_path_table(
     los_exists: np.ndarray,
     nlos_exists: np.ndarray,
 ) -> RTLinkSummary:
-    valid = np.asarray(path_table.valid, dtype=np.bool_)
+    return _summarize(
+        path_table.valid, path_table.a, geometric_path_count, los_exists, nlos_exists,
+    )
+
+
+def _summarize(
+    valid: np.ndarray,
+    coefficients: np.ndarray,
+    geometric_path_count: np.ndarray,
+    los_exists: np.ndarray,
+    nlos_exists: np.ndarray,
+) -> RTLinkSummary:
     has_signal = np.any(valid, axis=(2, 3, 4))
     power_per_pair = np.sum(
-        np.where(valid, np.abs(path_table.a) ** 2, 0.0),
+        np.where(valid, np.abs(coefficients) ** 2, 0.0),
         axis=-1,
         dtype=np.float64,
     )

@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 
 from sionna_measurement_sim.adapters.sionna_rt.shape_contracts import (
+    broadcast_path_metadata,
     to_project_path_interaction,
     to_project_path_scalar,
     to_project_path_vertices,
@@ -19,6 +20,15 @@ INTERACTION_SPECULAR = 1
 INTERACTION_DIFFUSE = 2
 INTERACTION_REFRACTION = 4
 INTERACTION_DIFFRACTION = 8
+
+
+def compact_path_fields(paths: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return unnormalized path coefficients and two masks, without full geometry."""
+    a = _complex_path_coefficients(_to_numpy(paths.a))
+    valid = _path_scalar_to_tx_first(_to_numpy(paths.valid), "valid").astype(np.bool_)
+    interactions = _interaction_to_tx_first(_to_numpy(paths.interactions), "interactions")
+    los = np.all(interactions == INTERACTION_NONE, axis=-1)
+    return a, broadcast_path_metadata(valid, a.shape), broadcast_path_metadata(los, a.shape)
 
 
 def paths_to_table(paths: Any) -> tuple[PathTable, np.ndarray, np.ndarray, np.ndarray]:
@@ -266,7 +276,7 @@ def _broadcast_path_metadata_to_coefficients(
 ) -> tuple[np.ndarray, ...]:
     """Broadcast synthetic-array path metadata to element-level coefficients."""
 
-    scalar_arrays = (
+    fields = (
         valid,
         tau_s,
         doppler_hz,
@@ -274,27 +284,19 @@ def _broadcast_path_metadata_to_coefficients(
         phi_t_rad,
         theta_r_rad,
         phi_r_rad,
+        interaction_type,
+        object_id,
+        primitive_id,
+        vertices_m,
         path_type,
         path_depth,
     )
-    broadcast_scalars = tuple(
-        np.broadcast_to(array, coefficient_shape).copy()
-        if array.shape != coefficient_shape
+    return tuple(
+        broadcast_path_metadata(array, coefficient_shape).copy()
+        if array.shape[:5] != coefficient_shape
         else array
-        for array in scalar_arrays
+        for array in fields
     )
-    depth = interaction_type.shape[-1]
-    interaction_shape = (*coefficient_shape, depth)
-    broadcast_interactions = tuple(
-        np.broadcast_to(array, interaction_shape).copy()
-        if array.shape != interaction_shape
-        else array
-        for array in (interaction_type, object_id, primitive_id)
-    )
-    vertex_shape = (*coefficient_shape, depth, 3)
-    if vertices_m.shape != vertex_shape:
-        vertices_m = np.broadcast_to(vertices_m, vertex_shape).copy()
-    return (*broadcast_scalars[:7], *broadcast_interactions, vertices_m, *broadcast_scalars[7:])
 
 
 def _path_gain_db(value: np.complex64) -> np.float32:
