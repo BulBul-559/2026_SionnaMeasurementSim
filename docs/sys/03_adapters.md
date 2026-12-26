@@ -48,7 +48,7 @@ def run_sionna_rt_truth(
 3. 设置天线阵列（`sionna.rt.PlanarArray`）和载波频率
 4. 调用 `sionna.rt.PathSolver` 计算路径
 5. 通过 `PathAdapter` 将 Sionna `Paths` 转为 domain `PathTable` 和 `PathSamples`
-6. 调用 `paths.cir()` 获取 CIR，通过 `cir_to_ofdm_channel` 转为 CFR
+6. 按需调用 `paths.cir()` 和 `paths.cfr()`，两者共用 `rt.normalize_delays`。默认 `false` 保留绝对传播时延，设为 `true` 时以首条到达路径为时间零点。
 7. 返回 `SionnaRTTruthAdapterResult`
 
 逐设备朝向来自resolved `Topology.tx_orientation_rad` / `rx_orientation_rad`。

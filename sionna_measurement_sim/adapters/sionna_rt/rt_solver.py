@@ -135,6 +135,7 @@ def run_sionna_rt_truth(
     cir_truth: CIRTruth | None = None
     if config.compute_cir:
         raw_cir_result = paths.cir(
+            normalize_delays=config.normalize_delays,
             sampling_frequency=config.sampling_frequency_hz or None,
             num_time_steps=config.num_time_steps,
             out_type="numpy",

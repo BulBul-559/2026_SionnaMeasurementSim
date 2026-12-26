@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from sionna_measurement_sim.adapters.sionna_rt.rt_solver import (
     SionnaRTConfig,
@@ -45,6 +46,36 @@ class TestCIRAdapter:
         assert cir.valid.shape == cir.coefficients.shape
         assert np.all(np.isfinite(cir.delays_s))
         assert np.all(cir.delays_s >= 0)
+
+    @pytest.mark.parametrize("normalize_delays", [False, True])
+    def test_cir_and_cfr_share_delay_reference(self, normalize_delays):
+        topology = load_topology_from_label(
+            Path("tests/fixtures/scenes/test/test5.json"), max_bs=1, max_ue=1,
+        )
+        frequency = FrequencyGrid.from_center_bandwidth(3.5e9, 20e6, 8)
+        result = run_sionna_rt_truth(
+            topology,
+            AntennaSpec(),
+            frequency,
+            SionnaRTConfig(
+                scene_file=Path("tests/fixtures/scenes/test/scene.xml"),
+                max_depth=1,
+                specular_reflection=True,
+                normalize_delays=normalize_delays,
+            ),
+        )
+        cir = result.cir_truth
+        assert cir is not None and result.truth is not None
+        valid = cir.valid[0]
+        absolute = result.path_table.tau_s[valid]
+        assert absolute.size and absolute.min() > 0
+        expected = absolute - absolute.min() if normalize_delays else absolute
+        np.testing.assert_allclose(cir.delays_s[0][valid], expected, atol=1e-13)
+
+        offsets = frequency.frequencies_hz - frequency.center_frequency_hz
+        phase = -2j * np.pi * cir.delays_s[0][..., None] * offsets
+        reconstructed = (cir.coefficients[0][..., None] * np.exp(phase)).sum(axis=-2)
+        np.testing.assert_allclose(reconstructed, result.truth.cfr, rtol=1e-5, atol=1e-9)
 
     def test_cir_dtype(self):
         topology = load_topology_from_label(
