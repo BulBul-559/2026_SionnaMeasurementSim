@@ -39,6 +39,9 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["sionna_measurement_sim"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"tests/fixtures/nr_srs_matlab.json" = "sionna_measurement_sim/benchmark/nr_srs_matlab.json"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
